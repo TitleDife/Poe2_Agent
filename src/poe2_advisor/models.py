@@ -1,0 +1,48 @@
+"""Dataclasses shared by all layers. Field names match the engine bridge's JSON."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+
+class _Model:
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)  # type: ignore[call-overload]
+
+
+@dataclass
+class Gem(_Model):
+    name: str
+    gem_id: str
+    is_support: bool
+    enabled: bool
+    tier: int | None
+    family: str | None
+
+
+@dataclass
+class SkillGroup(_Model):
+    index: int  # 1-based, as used by set_main_skill
+    label: str  # active gem names joined by " + "
+    gems: list[Gem]
+    dps: float  # CombinedDPS with this group as the main skill
+    support_slots: int | None  # None: PoB2 does not expose per-group socket counts
+
+
+@dataclass
+class Stats(_Model):
+    total_dps: float
+    combined_dps: float  # the ranking DPS everywhere
+    total_ehp: float
+    life: float
+    energy_shield: float
+    evasion: float
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CharacterSummary(_Model):
+    """No character name, by design: it must never reach Claude."""
+    class_name: str
+    ascendancy: str | None
+    level: int

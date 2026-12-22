@@ -1,0 +1,193 @@
+-- JSON-lines command loop inside headless PoB2. Run by host.py with the
+-- runtime copy as the working directory. Requests come from stdin; replies go
+-- through host_write() (from host.py), the only writer of the protocol channel.
+-- PoB2's own console prints go to stderr.
+--
+-- Request:  {"id": int, "cmd": str, "args": {}}
+-- Response: {"id": int, "ok": bool, "result": any, "error": str|null}
+
+package.path = "./?.lua;./lua/?.lua;./lua/?/init.lua;" .. package.path
+package.cpath = "./?.dll;" .. package.cpath
+arg = {}
+io.read = function() return "" end -- the wrapper waits on io.read after a startup error
+local stdin = io.stdin
+
+dofile("HeadlessWrapper.lua")
+if __mainObject__.promptMsg then
+	error("PoB2 startup failed: " .. tostring(__mainObject__.promptMsg))
+end
+
+local json = require("dkjson")
+local EMPTY_OBJECT = { __jsontype = "object" }
+
+local function object(t)
+	return setmetatable(t or {}, EMPTY_OBJECT)
+end
+
+local function num(x)
+	x = tonumber(x) or 0
+	if x ~= x or x == math.huge or x == -math.huge then return 0 end
+	return x
+end
+
+local function orNull(x)
+	if x == nil then return json.null end
+	return x
+end
+
+local function currentBuild()
+	build = __mainObject__.main.modes["BUILD"]
+	return build
+end
+
+local function readFile(path)
+	local f = assert(io.open(path, "rb"))
+	local body = f:read("*a")
+	f:close()
+	return body
+end
+
+-- Every recalculation goes through here.
+local function recalc()
+	build.buildFlag = true
+	build.calcsTab:BuildOutput()
+	runCallback("OnFrame")
+end
+
+local function summary()
+	local spec = build.spec
+	local asc = spec.curAscendClassName
+	if asc == nil or asc == "" or asc == "None" then asc = json.null end
+	return { class_name = spec.curClassName, ascendancy = asc, level = build.characterLevel }
+end
+
+local function gemInfo(gem)
+	local data = gem.gemData
+	local effect = data and data.grantedEffect
+	return {
+		name = (data and data.name) or gem.nameSpec or "?",
+		gem_id = gem.gemId or "",
+		is_support = (effect and effect.support) and true or false,
+		enabled = gem.enabled ~= false,
+		tier = orNull(data and data.Tier),
+		family = orNull(data and data.gemFamily),
+	}
+end
+
+local function groupInfo(index, group)
+	local gems, active = {}, {}
+	for _, gem in ipairs(group.gemList or {}) do
+		local info = gemInfo(gem)
+		gems[#gems + 1] = info
+		if not info.is_support then active[#active + 1] = info.name end
+	end
+	return {
+		index = index,
+		label = table.concat(active, " + "),
+		gems = gems,
+		dps = 0,
+		support_slots = json.null, -- PoB2 0.27 has no per-group socket count
+	}
+end
+
+local function stats()
+	local o = build.calcsTab.mainOutput or {}
+	local warnings = {}
+	local lines = build.controls.warnings and build.controls.warnings.lines
+	for _, line in ipairs(lines or {}) do warnings[#warnings + 1] = tostring(line) end
+	return {
+		total_dps = num(o.TotalDPS),
+		combined_dps = num(o.CombinedDPS),
+		total_ehp = num(o.TotalEHP),
+		life = num(o.Life),
+		energy_shield = num(o.EnergyShield),
+		evasion = num(o.Evasion),
+		warnings = warnings,
+	}
+end
+
+local commands = {}
+
+function commands.ping()
+	return "pong"
+end
+
+function commands.load_character(args)
+	local decoded = assert(json.decode(readFile(args.path)), "invalid character JSON")
+	local char = decoded.character or decoded
+	newBuild()
+	currentBuild()
+	build.importTab:ImportPassiveTreeAndJewels(char)
+	build.calcsTab:BuildOutput()
+	build.importTab:ImportItemsAndSkills(char)
+	runCallback("OnFrame")
+	recalc()
+	return summary()
+end
+
+function commands.load_build_xml(args)
+	loadBuildFromXML(readFile(args.path), args.path)
+	currentBuild()
+	recalc()
+	return summary()
+end
+
+function commands.list_skills()
+	local list = build.skillsTab.socketGroupList
+	local main = build.mainSocketGroup
+	local groups = {}
+	local ok, err = pcall(function()
+		for i, group in ipairs(list) do
+			local info = groupInfo(i, group)
+			build.mainSocketGroup = i
+			recalc()
+			info.dps = num(build.calcsTab.mainOutput.CombinedDPS)
+			groups[#groups + 1] = info
+		end
+	end)
+	build.mainSocketGroup = main
+	recalc()
+	if not ok then error(err, 0) end
+	return groups
+end
+
+function commands.set_main_skill(args)
+	local index = tonumber(args.index)
+	local count = #build.skillsTab.socketGroupList
+	if not index or index < 1 or index > count or index % 1 ~= 0 then
+		error(string.format("skill group index out of range: %s (have %d)", tostring(args.index), count), 0)
+	end
+	build.mainSocketGroup = index
+	recalc()
+	return object()
+end
+
+function commands.stats()
+	return stats()
+end
+
+local function reply(id, ok, result, err)
+	host_write(json.encode({ id = id, ok = ok, result = orNull(result), error = orNull(err) }))
+end
+
+host_write(json.encode({ ready = true, version = __mainObject__.versionNumber }))
+
+while true do
+	local line = stdin:read("*l")
+	if line == nil then break end
+	local req = json.decode(line)
+	if type(req) ~= "table" then
+		reply(json.null, false, nil, "invalid request")
+	else
+		local handler = commands[req.cmd]
+		if not handler then
+			reply(req.id, false, nil, "unknown command: " .. tostring(req.cmd))
+		else
+			local ok, result = xpcall(function() return handler(req.args or {}) end, function(e)
+				io.stderr:write(debug.traceback(tostring(e), 2), "\n")
+				return tostring(e)
+			end)
+			if ok then reply(req.id, true, result, nil) else reply(req.id, false, nil, result) end
+		end
+	end
+end

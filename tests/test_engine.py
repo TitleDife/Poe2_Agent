@@ -1,0 +1,91 @@
+import json
+import os
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from poe2_advisor.config import AppConfig
+from poe2_advisor.engine.client import EngineClient, EngineError, EngineTimeout
+
+FAKE_WORKER = textwrap.dedent('''
+    import json, sys, time
+    print("some PoB console noise")
+    print(json.dumps({"ready": True, "version": "9.9.9"}), flush=True)
+    for line in sys.stdin:
+        req = json.loads(line)
+        cmd, args = req["cmd"], req["args"]
+        print("noise before reply", flush=True)
+        if cmd == "hang":
+            time.sleep(60)
+        if cmd == "fail":
+            resp = {"id": req["id"], "ok": False, "result": None, "error": "boom"}
+        else:
+            resp = {"id": req["id"], "ok": True, "result": {"cmd": cmd, "args": args}, "error": None}
+        print(json.dumps(resp), flush=True)
+''')
+
+
+@pytest.fixture
+def fake_client(tmp_path):
+    script = tmp_path / "fake_worker.py"
+    script.write_text(FAKE_WORKER, encoding="utf-8")
+    config = AppConfig(data_dir=tmp_path, engine_timeout_s=1.0, engine_startup_timeout_s=10.0)
+    client = EngineClient(tmp_path, config, worker_cmd=[sys.executable, "-u", str(script)])
+    yield client
+    client.close()
+
+
+def test_start_returns_version_and_ignores_noise(fake_client):
+    assert fake_client.start() == "9.9.9"
+    assert fake_client.request("ping") == {"cmd": "ping", "args": {}}
+
+
+def test_timeout_restarts_worker(fake_client):
+    fake_client.start()
+    with pytest.raises(EngineTimeout):
+        fake_client.request("hang")
+    assert fake_client.request("ping") == {"cmd": "ping", "args": {}}
+
+
+def test_engine_error_keeps_worker(fake_client):
+    fake_client.start()
+    with pytest.raises(EngineError, match="boom"):
+        fake_client.request("fail")
+    assert fake_client.request("ping", x=1) == {"cmd": "ping", "args": {"x": 1}}
+
+
+def test_restart_replays_load_and_settings(fake_client, tmp_path):
+    fake_client.start()
+    fake_client.request("set_main_skill", index=9)  # before any load: dropped by the load
+    fake_client.request("load_character", path="a.json")
+    fake_client.request("set_main_skill", index=2)
+    fake_client.request("set_main_skill", index=3)
+    sent = []
+    original = fake_client._call
+    fake_client._call = lambda cmd, args, timeout: sent.append((cmd, args)) or original(cmd, args, timeout)
+    fake_client.restart()
+    assert sent == [("load_character", {"path": "a.json"}), ("set_main_skill", {"index": 3})]
+
+
+@pytest.mark.engine
+def test_real_engine_lists_shadow_skills(engine_client, fixture_character):
+    level = json.loads(fixture_character.read_text(encoding="utf-8"))["character"]["level"]
+    summary = engine_client.request("load_character", path=str(fixture_character))
+    assert summary["class_name"] == "Shadow"
+    assert summary["level"] == level
+    assert "name" not in summary
+    groups = engine_client.request("list_skills")
+    assert any(g["dps"] > 0 for g in groups)
+    gem = groups[0]["gems"][0]
+    assert set(gem) == {"name", "gem_id", "is_support", "enabled", "tier", "family"}
+    stats = engine_client.request("stats")
+    assert stats["life"] > 0
+    assert isinstance(stats["warnings"], list)
+    best = max(groups, key=lambda g: g["dps"])
+    assert engine_client.request("set_main_skill", index=best["index"]) == {}
+    assert engine_client.request("stats")["combined_dps"] == pytest.approx(best["dps"])
+    with pytest.raises(EngineError):
+        engine_client.request("set_main_skill", index=999)
+    assert engine_client.request("ping") == "pong"
