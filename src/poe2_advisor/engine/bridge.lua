@@ -198,6 +198,117 @@ function commands.stats()
 	return stats()
 end
 
+-- What-if helpers. Every what-if runs with the group as the main skill and
+-- restores the build exactly (gem lists, main group, outputs), even on error.
+
+local function socketGroup(args)
+	local list = build.skillsTab.socketGroupList
+	local index = tonumber(args.group)
+	if not index or index % 1 ~= 0 or not list[index] then
+		error(string.format("skill group index out of range: %s (have %d)", tostring(args.group), #list), 0)
+	end
+	return index, list[index]
+end
+
+local function gemIndex(group, value, what)
+	local index = tonumber(value)
+	if not index or index % 1 ~= 0 or not group.gemList[index] then
+		error(string.format("%s out of range: %s (have %d)", what, tostring(value), #group.gemList), 0)
+	end
+	return index
+end
+
+-- Runs edit(group) then fn() with the group as main skill; restores everything after.
+local function whatIf(index, group, edit, fn)
+	local main = build.mainSocketGroup
+	local gems, enabled = {}, {}
+	for i, gem in ipairs(group.gemList) do gems[i], enabled[i] = gem, gem.enabled end
+	local mainActive, mainActiveCalcs = group.mainActiveSkill, group.mainActiveSkillCalcs
+	local ok, result = pcall(function()
+		build.mainSocketGroup = index
+		if edit then
+			edit(group)
+			build.skillsTab:ProcessSocketGroup(group)
+		end
+		recalc()
+		return fn()
+	end)
+	for i = #group.gemList, 1, -1 do group.gemList[i] = nil end
+	for i, gem in ipairs(gems) do gem.enabled = enabled[i]; group.gemList[i] = gem end
+	group.mainActiveSkill, group.mainActiveSkillCalcs = mainActive, mainActiveCalcs
+	build.skillsTab:ProcessSocketGroup(group)
+	build.mainSocketGroup = main
+	recalc()
+	if not ok then error(result, 0) end
+	return result
+end
+
+local function groupActiveSkills(group)
+	local found = {}
+	local env = build.calcsTab.mainEnv
+	for _, skill in ipairs((env and env.player.activeSkillList) or {}) do
+		if skill.socketGroup == group then found[#found + 1] = skill end
+	end
+	return found
+end
+
+function commands.support_candidates(args)
+	local index, group = socketGroup(args)
+	local maxTier = tonumber(args.max_tier)
+	if not maxTier then error("support_candidates needs max_tier:number", 0) end
+	local function collect()
+		local skills = groupActiveSkills(group)
+		if not skills[1] then error("no active skill in group " .. index, 0) end
+		local have = {}
+		for _, gem in ipairs(group.gemList) do have[gem.gemId or ""] = true end
+		local out = {}
+		for gemId, data in pairs(build.data.gems) do
+			local effect = data.grantedEffect
+			local lineage = data.tags and data.tags.lineage and true or false
+			local tier = tonumber(data.Tier)
+			if data.tags and data.tags.support and effect and effect.support and not have[gemId]
+				and (lineage or (tier and tier >= 1 and tier <= maxTier)) then
+				for _, skill in ipairs(skills) do
+					if calcLib.canGrantedEffectSupportActiveSkill(effect, skill) then
+						out[#out + 1] = { gem_id = gemId, name = data.name, tier = orNull(tier),
+							family = orNull(data.gemFamily), lineage = lineage }
+						break
+					end
+				end
+			end
+		end
+		table.sort(out, function(a, b) return a.gem_id < b.gem_id end)
+		return out
+	end
+	if groupActiveSkills(group)[1] then return collect() end
+	return whatIf(index, group, nil, collect) -- group not in mainEnv: make it main for a moment
+end
+
+function commands.support_remove(args)
+	local index, group = socketGroup(args)
+	local gi = gemIndex(group, args.gem_index, "gem_index")
+	return whatIf(index, group, function(g) g.gemList[gi].enabled = false end, stats)
+end
+
+function commands.support_add(args)
+	local index, group = socketGroup(args)
+	local data = build.data.gems[args.gem_id or ""]
+	if not (data and data.grantedEffect and data.grantedEffect.support) then
+		error("unknown support gem: " .. tostring(args.gem_id), 0)
+	end
+	local replace = args.replace_index ~= nil and gemIndex(group, args.replace_index, "replace_index") or nil
+	local gem = { nameSpec = data.name, gemId = args.gem_id, level = 1, quality = 0, enabled = true,
+		enableGlobal1 = true, enableGlobal2 = true, count = 1, corruptLevel = 0, support = true }
+	return whatIf(index, group, function(g)
+		if replace then g.gemList[replace] = gem else g.gemList[#g.gemList + 1] = gem end
+	end, stats)
+end
+
+function commands.group_dps(args)
+	local index, group = socketGroup(args)
+	return whatIf(index, group, nil, function() return num(build.calcsTab.mainOutput.CombinedDPS) end)
+end
+
 local function reply(id, ok, result, err)
 	host_write(json.encode({ id = id, ok = ok, result = orNull(result), error = orNull(err) }))
 end

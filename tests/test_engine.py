@@ -153,3 +153,66 @@ def test_condition_roundtrip(engine_client, fixture_character):
     assert engine_client.request("stats") == original
     with pytest.raises(EngineError):
         engine_client.request("set_condition", var="noSuchOption", value=True)
+
+
+def _blade_of_night(engine_client, fixture_character):
+    engine_client.request("load_character", path=str(fixture_character))
+    groups = engine_client.request("list_skills")
+    group = next(g for g in groups if "Blade of Night" in g["label"])
+    return group, groups
+
+
+def _gem_lists(groups):
+    return [[(gem["gem_id"], gem["enabled"]) for gem in g["gems"]] for g in groups]
+
+
+@pytest.mark.engine
+def test_candidates_exclude_incompatible(engine_client, fixture_character):
+    group, _ = _blade_of_night(engine_client, fixture_character)
+    candidates = engine_client.request("support_candidates", group=group["index"], max_tier=5)
+    names = {c["name"] for c in candidates}
+    # Blade of Night is a melee attack: spell-only / minion-only supports (tier 1-5) cannot support it.
+    # (Heavy Swing requires only SkillType.Melee, so PoB data rates it compatible with Blade of Night.)
+    assert candidates and not names & {"Arcane Surge", "Rapid Casting I", "Minion Mastery"}
+    assert set(candidates[0]) == {"gem_id", "name", "tier", "family", "lineage"}
+    have = {gem["gem_id"] for gem in group["gems"]}
+    assert not have & {c["gem_id"] for c in candidates}
+    for c in candidates:
+        assert c["lineage"] or (c["tier"] is not None and 1 <= c["tier"] <= 5)
+    low = engine_client.request("support_candidates", group=group["index"], max_tier=1)
+    assert all(c["lineage"] or c["tier"] == 1 for c in low)
+    assert len(low) < len(candidates)
+
+
+@pytest.mark.engine
+def test_remove_brutality_raises_dps(engine_client, fixture_character):
+    group, groups = _blade_of_night(engine_client, fixture_character)
+    engine_client.request("set_main_skill", index=1)
+    before = engine_client.request("stats")
+    gem_index = next(i for i, gem in enumerate(group["gems"], 1) if gem["name"] == "Brutality II")
+    after = engine_client.request("support_remove", group=group["index"], gem_index=gem_index)
+    assert after["combined_dps"] > group["dps"]
+    assert engine_client.request("group_dps", group=group["index"]) == pytest.approx(group["dps"])
+    assert engine_client.request("stats") == before
+    assert _gem_lists(engine_client.request("list_skills")) == _gem_lists(groups)
+    with pytest.raises(EngineError):
+        engine_client.request("support_remove", group=group["index"], gem_index=99)
+
+
+@pytest.mark.engine
+def test_add_then_state_restored(engine_client, fixture_character):
+    group, groups = _blade_of_night(engine_client, fixture_character)
+    before = engine_client.request("stats")
+    candidate = engine_client.request("support_candidates", group=group["index"], max_tier=5)[0]
+    added = engine_client.request("support_add", group=group["index"], gem_id=candidate["gem_id"],
+                                  replace_index=None)
+    assert added["combined_dps"] >= 0
+    assert engine_client.request("stats") == before
+    replace = next(i for i, gem in enumerate(group["gems"], 1) if gem["is_support"])
+    engine_client.request("support_add", group=group["index"], gem_id=candidate["gem_id"],
+                          replace_index=replace)
+    assert engine_client.request("stats") == before
+    assert _gem_lists(engine_client.request("list_skills")) == _gem_lists(groups)
+    with pytest.raises(EngineError):
+        engine_client.request("support_add", group=group["index"], gem_id="no/such/gem", replace_index=None)
+    assert engine_client.request("stats") == before
