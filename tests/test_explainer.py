@@ -1,5 +1,7 @@
 import json
+import sys
 import threading
+from pathlib import Path
 
 from poe2_advisor.config import AppConfig
 from poe2_advisor.explainer import UNAVAILABLE_MSG, Explainer
@@ -38,6 +40,39 @@ def test_parses_cli_json_envelope(tmp_path):
     assert args[:4] == ["C:/bin/claude.cmd", "-p", "--output-format", "json"]
     assert "--model" in args and "m1" in args
     assert timeout == 90.0 and stdin
+
+
+def test_cli_runs_without_tools_sessions_or_mcp(tmp_path):
+    r = FakeRunner(envelope(REPLY))
+    make(tmp_path, r).explain(ANALYSIS)
+    args = r.calls[0][0]
+    assert args[args.index("--tools") + 1] == ""
+    assert "--no-session-persistence" in args and "--strict-mcp-config" in args
+    assert args[args.index("--output-format") + 1] == "json"
+
+
+def test_default_runner_uses_an_empty_claude_folder(tmp_path):
+    ex = Explainer(AppConfig(data_dir=tmp_path / "data"), which=lambda n: None)
+    assert ex.runner.cwd == tmp_path / "data" / "claude"
+    code, out = ex.runner([sys.executable, "-c", "import os; print(os.getcwd())"], "", 30)
+    assert code == 0 and Path(out.strip()) == tmp_path / "data" / "claude"
+
+
+def test_all_empty_reply_is_unavailable(tmp_path):
+    empty = {"supports": [], "pairings": [], "passives": []}
+    for reply in (empty, {}):
+        exp = make(tmp_path, FakeRunner(envelope(reply))).explain(ANALYSIS)
+        assert exp.status == "unavailable" and exp.message == UNAVAILABLE_MSG
+    assert not list((tmp_path / "explain_cache").glob("*.json"))
+
+
+def test_cached_reads_without_cli(tmp_path):
+    r = FakeRunner(envelope(REPLY))
+    ex = make(tmp_path, r)
+    assert ex.cached(ANALYSIS) is None
+    ex.explain(ANALYSIS)
+    offline = make(tmp_path, FakeRunner(envelope(REPLY)), which=lambda n: None)
+    assert offline.cached(ANALYSIS).status == "ok"
 
 
 def test_cache_hit_skips_cli(tmp_path):

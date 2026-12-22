@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from .config import AppConfig
@@ -55,16 +56,23 @@ def _reap(proc: subprocess.Popen[str]) -> None:
 
 
 class SubprocessRunner:
-    """Default runner: Popen so `kill()` can terminate in-flight processes."""
+    """Default runner: Popen so `kill()` can terminate in-flight processes.
 
-    def __init__(self) -> None:
+    `cwd` (created if missing) keeps `claude` out of the repo / launch folder.
+    """
+
+    def __init__(self, cwd: Path | None = None) -> None:
+        self.cwd = Path(cwd) if cwd is not None else None
         self._procs: set[subprocess.Popen[str]] = set()
         self._lock = threading.Lock()
 
     def __call__(self, args: list[str], stdin_text: str, timeout: float) -> tuple[int, str]:
         try:
+            if self.cwd is not None:
+                self.cwd.mkdir(parents=True, exist_ok=True)
             proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
+                                    stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                                    cwd=self.cwd)
         except OSError:
             return 127, ""
         with self._lock:
@@ -137,6 +145,8 @@ def _parse_reply(text: str) -> dict[str, list[dict[str, Any]]] | None:
         if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
             return None
         sections[key] = items
+    if not any(sections.values()):
+        return None  # nothing explained: treat like no reply
     return sections
 
 
@@ -144,7 +154,8 @@ class Explainer:
     def __init__(self, config: AppConfig, runner: Runner | None = None,
                  which: Callable[[str], str | None] = shutil.which) -> None:
         self.config = config
-        self.runner: Runner = runner if runner is not None else SubprocessRunner()
+        self.runner: Runner = runner if runner is not None else SubprocessRunner(
+            cwd=config.data_dir / "claude")
         self._which = which
         self._lock = threading.Lock()
         self._gen = 0
@@ -166,20 +177,33 @@ class Explainer:
     def _unavailable(self) -> Explanation:
         return Explanation(status="unavailable", sections={}, message=UNAVAILABLE_MSG)
 
-    def explain(self, analysis_dict: dict[str, Any]) -> Explanation:
-        data = _strip_names(analysis_dict)
+    def _cache_file(self, data: dict[str, Any]) -> Path:
         canonical = json.dumps(data, ensure_ascii=False, sort_keys=True)
         key = hashlib.sha256((canonical + "|" + (self.config.claude_model or "")).encode("utf-8")).hexdigest()
-        cache_file = self.config.data_dir / "explain_cache" / f"{key}.json"
-        if cache_file.is_file():
-            try:
-                return Explanation(**json.loads(cache_file.read_text(encoding="utf-8")))
-            except (ValueError, TypeError):
-                pass
+        return self.config.data_dir / "explain_cache" / f"{key}.json"
+
+    def cached(self, analysis_dict: dict[str, Any]) -> Explanation | None:
+        """The cached explanation for this analysis, without running the CLI."""
+        cache_file = self._cache_file(_strip_names(analysis_dict))
+        if not cache_file.is_file():
+            return None
+        try:
+            return Explanation(**json.loads(cache_file.read_text(encoding="utf-8")))
+        except (ValueError, TypeError, OSError):
+            return None
+
+    def explain(self, analysis_dict: dict[str, Any]) -> Explanation:
+        hit = self.cached(analysis_dict)
+        if hit is not None:
+            return hit
+        data = _strip_names(analysis_dict)
+        cache_file = self._cache_file(data)
         cli = self._cli()
         if not cli:
             return self._unavailable()
-        args = [cli, "-p", "--output-format", "json"]
+        # No tools, no MCP servers, no saved session: the prompt only needs text back.
+        args = [cli, "-p", "--output-format", "json", "--tools", "",
+                "--no-session-persistence", "--strict-mcp-config"]
         if self.config.claude_model:
             args += ["--model", self.config.claude_model]
         try:
