@@ -2,6 +2,8 @@ import json
 import threading
 import time
 
+from pathlib import Path
+
 import pytest
 
 from conftest import write_manifest
@@ -42,7 +44,8 @@ class FakeEngine:
     def __init__(self, runtime_dir, config):
         self.runtime_dir = runtime_dir
         self.sent = []
-        self.files = {}  # path -> {"dps": float, "level": int, "gate": Event|None}
+        self.files = {}  # source path -> {"dps": float, "level": int, "gate": Event|None}
+        self.loaded = []  # source paths, matched by content: the service sends a copy
         self.current = None
         self.started = False
 
@@ -56,7 +59,9 @@ class FakeEngine:
     def request(self, cmd, timeout=None, **args):
         self.sent.append((cmd, args))
         if cmd in ("load_character", "load_build_xml"):
-            info = self.files.get(args["path"], {"dps": 10.0, "level": 42})
+            source = self._source(args["path"])
+            self.loaded.append(source)
+            info = self.files.get(source, {"dps": 10.0, "level": 42})
             gate = info.get("gate")
             if gate is not None:
                 gate.wait(5)
@@ -70,20 +75,32 @@ class FakeEngine:
             return {}
         raise AssertionError(f"unexpected command {cmd}")
 
+    def _source(self, path):
+        body = Path(path).read_bytes()
+        return next((p for p in self.files if Path(p).is_file() and Path(p).read_bytes() == body),
+                    path)
+
 
 class FakeExplainer:
-    def __init__(self, available=True, answer=True):
+    def __init__(self, available=True, answer=True, cache=None, status="ok"):
         self._available = available
         self.answer = answer
+        self.cache = cache
+        self.status = status
         self.calls = []
+        self.available_calls = 0
 
     def available(self):
+        self.available_calls += 1
         return self._available
+
+    def cached(self, analysis_dict):
+        return self.cache
 
     def explain_async(self, analysis_dict, on_done):
         self.calls.append(analysis_dict)
         if self.answer:
-            threading.Thread(target=on_done, args=(Explanation(status="ok", sections={
+            threading.Thread(target=on_done, args=(Explanation(status=self.status, sections={
                 "supports": [], "pairings": [], "passives": []}),), daemon=True).start()
 
 
@@ -182,7 +199,8 @@ def test_state_reports_missing_pob(tmp_path):
     svc.start()
     svc.stop()
     assert published[-1]["status"] == "no_pob"
-    assert published[-1]["warnings"] == [f"ไม่พบ Path of Building 2 ที่ {missing}"]
+    assert published[-1]["warnings"] == [
+        f"ไม่พบ Path of Building 2 ที่ {missing} แล้วเปิดโปรแกรมนี้ใหม่"]
 
 
 def test_state_reports_outdated_pob(tmp_path):
@@ -193,9 +211,42 @@ def test_state_reports_outdated_pob(tmp_path):
                           lambda *a: pytest.fail("engine must not start"), FakeExplainer(),
                           published.append)
     svc.start()
+    svc.set_preset("mapping")
+    svc.set_main_skill(1)
+    svc.select_source("build", tmp_path / "x.xml")
     svc.stop()
     assert published[-1]["status"] == "outdated_pob"
-    assert published[-1]["warnings"] == ["PoB2 เวอร์ชันเก่าเกินไป (ต้อง 0.27.0 ขึ้นไป)"]
+    assert all(s["status"] != "loading" for s in published)
+    assert published[-1]["warnings"] == [
+        "PoB2 เวอร์ชันเก่าเกินไป (ต้อง 0.27.0 ขึ้นไป) แล้วเปิดโปรแกรมนี้ใหม่"]
+
+
+def test_triggers_without_pob_keep_the_error(tmp_path):
+    missing = tmp_path / "nowhere"
+    published = []
+    svc = AnalysisService(AppConfig(data_dir=tmp_path / "d", pob_install=missing),
+                          lambda *a: pytest.fail("engine must not start"), FakeExplainer(),
+                          published.append)
+    svc.start()
+    svc.set_preset("mapping")
+    svc.select_source("build", tmp_path / "x.xml")
+    assert svc.wait_idle(1)
+    svc.stop()
+    assert [s["status"] for s in published] == ["starting", "no_pob"]
+
+
+def test_pending_update_says_restart(tmp_path):
+    root = tmp_path / "pob"
+    write_manifest(root, "0.27.0")
+    write_manifest(root / "Update", "0.28.0")
+    published = []
+    svc = AnalysisService(AppConfig(data_dir=tmp_path / "d", pob_install=root),
+                          lambda *a: pytest.fail("engine must not start"), FakeExplainer(),
+                          published.append)
+    svc.start()
+    svc.stop()
+    assert published[-1]["warnings"] == [
+        "PoB2 มีอัปเดตค้าง — เปิด PoB2 แล้วกดอัปเดต แล้วเปิดโปรแกรมนี้ใหม่"]
 
 
 def test_numbers_published_before_explanation(harness, patched):
@@ -242,7 +293,7 @@ def test_newer_file_supersedes_running_analysis(harness, tmp_path):
     h.wait(lambda s: s["status"] == "ready")
     h.service.select_source("build", a)
     deadline = time.monotonic() + 5
-    while ("load_build_xml", {"path": str(a)}) not in h.engine.sent:
+    while str(a) not in h.engine.loaded:
         assert time.monotonic() < deadline
         time.sleep(0.01)
     h.service.select_source("build", b)  # while a's load is still running
@@ -419,6 +470,64 @@ def test_explainer_unavailable_is_published(harness):
     final = h.wait(lambda s: s["explanation"]["status"] == "unavailable")
     assert final["explanation"]["message"] == UNAVAILABLE
     assert h.explainer.calls == []
+
+
+def test_cached_explanation_shown_even_when_claude_is_unavailable(harness):
+    cached = Explanation(status="ok", sections={"supports": [{"title": "t"}]})
+    h = harness(explainer=FakeExplainer(available=False, cache=cached))
+    h.service.start()
+    final = h.wait(lambda s: s["explanation"]["status"] == "ok")
+    assert final["explanation"]["sections"] == {"supports": [{"title": "t"}]}
+    assert h.explainer.available_calls == 0 and h.explainer.calls == []
+
+
+def test_claude_availability_checked_once_until_a_call_fails(harness):
+    h = harness()
+    h.service.start()
+    h.wait(lambda s: s["status"] == "ready" and s["explanation"]["status"] == "ok")
+    h.service.set_preset("mapping")
+    h.wait(lambda s: s["status"] == "ready" and s["preset"] == "mapping" and s["explanation"]["status"] == "ok")
+    assert h.explainer.available_calls == 1 and len(h.explainer.calls) == 2
+    h.explainer.status = "unavailable"
+    h.service.set_preset("boss")
+    h.wait(lambda s: s["status"] == "ready" and s["preset"] == "boss" and s["explanation"]["status"] == "unavailable")
+    h.explainer.status = "ok"
+    h.service.set_preset("mapping")
+    h.wait(lambda s: s["status"] == "ready" and s["preset"] == "mapping" and s["explanation"]["status"] == "ok")
+    assert h.explainer.available_calls == 2  # re-checked after the failed call
+
+
+def test_engine_gets_an_ascii_copy_of_a_thai_named_source(harness, tmp_path):
+    h = harness()
+    h.service.start()
+    h.wait(lambda s: s["status"] == "ready")
+    h.service.wait_idle(5)
+    build = tmp_path / "บิลด์ทดสอบ" / "ชาโดว์.xml"
+    build.parent.mkdir()
+    build.write_text("<thai/>", encoding="utf-8")
+    h.files[str(build)] = {"dps": 77.0, "level": 40}
+    h.engine.files[str(build)] = h.files[str(build)]
+    h.service.select_source("build", build)
+    final = h.wait(lambda s: s["status"] == "ready" and s["stats"]["combined_dps"] == 77.0)
+    assert final["source"] == "build:ชาโดว์.xml"
+    sent = [a["path"] for c, a in h.engine.sent if c == "load_build_xml"]
+    assert sent == [str(h.config.data_dir / "current_source.xml")] and sent[0].isascii()
+    chars = [a["path"] for c, a in h.engine.sent if c == "load_character"]
+    assert chars and set(chars) == {str(h.config.data_dir / "current_source.json")}
+    assert (h.config.data_dir / "current_source.xml").read_text(encoding="utf-8") == "<thai/>"
+
+
+def test_hung_supports_are_reported(harness, monkeypatch):
+    def hanging_supports(engine, groups, main, level, config, bl):
+        bl.skipped.update({"id_A", "id_B"})
+        return []
+
+    monkeypatch.setattr(service_mod, "analyze_supports", hanging_supports)
+    h = harness()
+    h.service.start()
+    final = h.wait(lambda s: s["status"] == "ready")
+    assert final["warnings"] == ["ข้าม support ที่คำนวณค้าง 2 ตัว"]
+    assert h.service.blacklist.version == "0.27.0"
 
 
 def test_silent_explainer_times_out(harness):

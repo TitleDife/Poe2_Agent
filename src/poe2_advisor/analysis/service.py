@@ -5,6 +5,8 @@ import copy
 import json
 import logging
 import os
+import shutil
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,9 +28,11 @@ PRESETS = ("boss", "mapping")
 DEFAULT_PRESET = "boss"
 EXPLAIN_GRACE_S = 30.0
 
-MSG_NO_POB = "ไม่พบ Path of Building 2 ที่ {path}"
-MSG_PENDING_UPDATE = "PoB2 มีอัปเดตค้าง — เปิด PoB2 แล้วกดอัปเดต"
-MSG_OLD_POB = f"PoB2 เวอร์ชันเก่าเกินไป (ต้อง {MIN_VERSION} ขึ้นไป)"
+# PoB2 is checked once at start: these tell the user to restart this app afterwards.
+MSG_RESTART = " แล้วเปิดโปรแกรมนี้ใหม่"
+MSG_NO_POB = "ไม่พบ Path of Building 2 ที่ {path}" + MSG_RESTART
+MSG_PENDING_UPDATE = "PoB2 มีอัปเดตค้าง — เปิด PoB2 แล้วกดอัปเดต" + MSG_RESTART
+MSG_OLD_POB = f"PoB2 เวอร์ชันเก่าเกินไป (ต้อง {MIN_VERSION} ขึ้นไป)" + MSG_RESTART
 MSG_RUNTIME = "เตรียมไฟล์ PoB2 ไม่สำเร็จ (ครั้งแรกต้องต่ออินเทอร์เน็ต)"
 MSG_ENGINE = "เปิด engine ของ PoB2 ไม่สำเร็จ"
 MSG_NO_CHARACTER = "ไม่พบไฟล์ตัวละคร — เปิด PoB2 แล้ว import ตัวละครก่อน"
@@ -42,6 +46,8 @@ MSG_SECTION = {
     "pairings": "วิเคราะห์การจับคู่สกิลไม่สำเร็จ",
 }
 MSG_EXPLAIN_UNAVAILABLE = "ยังไม่มีคำอธิบาย (Claude Code ไม่พร้อม)"
+MSG_HUNG_SKIPPED = "ข้าม support ที่คำนวณค้าง {n} ตัว"
+SOURCE_COPY = "current_source"
 
 
 def _now() -> str:
@@ -107,7 +113,7 @@ class AnalysisService:
         self.publish = publish
         self.prepare = prepare
         self.watch_interval_s = watch_interval_s
-        self.blacklist = Blacklist(config.data_dir / "hang_blacklist.json")
+        self.blacklist: Blacklist | None = None  # needs the PoB2 version: made in start()
         self.prefs_path = config.data_dir / "prefs.json"
 
         self._lock = threading.RLock()
@@ -124,6 +130,7 @@ class AnalysisService:
         self._source_kind = "character"
         self._source_path: Path | None = None
         self._preset = DEFAULT_PRESET
+        self._claude_ok: bool | None = None  # cached explainer.available(); None: check
         self._state: dict[str, Any] = self._blank_state("starting")
 
     # -- public API ------------------------------------------------------
@@ -146,6 +153,7 @@ class AnalysisService:
             self._update(status="outdated_pob", warnings=[MSG_PENDING_UPDATE])
             return
         self._pob = pob
+        self.blacklist = Blacklist(self.config.data_dir / "hang_blacklist.json", pob.version)
         with self._lock:
             self._source_path = character_file(pob)
             self._worker = threading.Thread(target=self._run, name="analysis", daemon=True)
@@ -223,6 +231,8 @@ class AnalysisService:
         """Start a new generation. With announce, publish status "loading" (plus the
         changed preset/source/main skill) at once, so the UI shows the request landed."""
         with self._wake:
+            if self._worker is None:
+                return  # no worker (no/outdated PoB2, or stopped): keep the current state
             self._gen += 1
             self._wake.notify_all()
             if announce and not self._stopping:
@@ -323,8 +333,9 @@ class AnalysisService:
         try:
             if not path.is_file():
                 raise _Failed(MSG_NO_CHARACTER if kind == "character" else MSG_NO_BUILD)
+            snapshot = self._snapshot(path, kind)
             cmd = "load_character" if kind == "character" else "load_build_xml"
-            raw = self._step(gen, MSG_LOAD[kind], lambda: engine.request(cmd, path=str(path)))
+            raw = self._step(gen, MSG_LOAD[kind], lambda: engine.request(cmd, path=str(snapshot)))
             character = CharacterSummary(raw["class_name"], raw.get("ascendancy"), int(raw["level"]))
             # A load resets the engine config and the client's replay log.
             self._step(gen, MSG_LOAD[kind], lambda: engine.request("set_preset", preset=preset))
@@ -342,9 +353,12 @@ class AnalysisService:
                      skills=[g.to_dict() for g in groups], stats=stats.to_dict())
 
         level = character.level
+        blacklist = self.blacklist
+        assert blacklist is not None
+        blacklist.skipped.clear()
         sections: dict[str, Callable[[], list[Any]]] = {
             "supports": lambda: analyze_supports(engine, groups, main, level, self.config,
-                                                 self.blacklist),
+                                                 blacklist),
             "passives": lambda: analyze_passives(engine, stats),
             "pairings": lambda: analyze_pairings(engine, stats, groups, level, self.config),
         }
@@ -360,6 +374,11 @@ class AnalysisService:
                 self._update(gen, warnings=warnings)
                 options = []
             self._check(gen)
+            if name == "supports" and blacklist.skipped:
+                with self._lock:
+                    warnings = self._state["warnings"] + [
+                        MSG_HUNG_SKIPPED.format(n=len(blacklist.skipped))]
+                self._update(gen, warnings=warnings)
             results[name] = options
             with self._lock:
                 best = dict(self._state["best"], **{name: 0 if options else None})
@@ -368,6 +387,24 @@ class AnalysisService:
         self._update(gen, status="ready")
         analysis = self._explain_input(character, preset, groups, main, stats, results)
         self._explain(gen, analysis)
+
+    def _snapshot(self, path: Path, kind: str) -> Path:
+        """Copy the source to an ASCII path for the engine (Lua's io.open cannot open
+        non-ASCII Windows paths); the copy is also a stable snapshot of the file."""
+        suffix = ".json" if kind == "character" else ".xml"
+        folder = self.config.data_dir
+        if not str(folder).isascii():
+            folder = Path(tempfile.gettempdir()) / "poe2-advisor"
+            if not str(folder).isascii():
+                log.warning("no ASCII folder for the source copy: %s", folder)
+        target = folder / (SOURCE_COPY + suffix)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+        except OSError as exc:
+            log.exception("copying %s failed", path)
+            raise _Failed(MSG_LOAD[kind]) from exc
+        return target
 
     # -- main skill prefs ------------------------------------------------
 
@@ -406,18 +443,34 @@ class AnalysisService:
             **{name: [o.to_dict() for o in options] for name, options in results.items()},
         }
 
+    def _claude_available(self) -> bool:
+        """explainer.available() once (it runs `claude --version`); re-checked only
+        after an explanation fails."""
+        if self._claude_ok is None:
+            try:
+                self._claude_ok = bool(self.explainer.available())
+            except Exception:
+                log.exception("explainer.available failed")
+                self._claude_ok = False
+        return self._claude_ok
+
     def _explain(self, gen: int, analysis: dict[str, Any]) -> None:
         try:
-            available = bool(self.explainer.available())
+            cached = self.explainer.cached(analysis)
         except Exception:
-            log.exception("explainer.available failed")
-            available = False
+            log.exception("explainer.cached failed")
+            cached = None
         self._check(gen)
-        if not available:
+        if cached is not None:
+            self._update(gen, explanation=cached.to_dict())
+            return
+        if not self._claude_available():
             self._update(gen, explanation=_unavailable_explanation())
             return
 
         def on_done(exp: Explanation) -> None:
+            if exp.status != "ok":
+                self._claude_ok = None  # a failed call: check availability again next time
             self._update(gen, explanation=exp.to_dict())
 
         def on_timeout() -> None:
