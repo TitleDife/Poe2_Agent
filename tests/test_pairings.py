@@ -1,3 +1,7 @@
+import contextlib
+import threading
+import time
+
 import pytest
 
 from poe2_advisor.analysis.pairings import CONDITIONS, analyze_pairings
@@ -29,6 +33,9 @@ class FakeEngine:
     def __init__(self, gains, gems=GEMS, fail_on=None):
         self.gains, self.gems, self.fail_on = gains, gems, fail_on
         self.calls = []
+
+    def exclusive(self):
+        return contextlib.nullcontext()
 
     def request(self, cmd, timeout=None, **args):
         self.calls.append((cmd, args))
@@ -110,3 +117,41 @@ def test_real_skill_gems_and_pairings(engine_client, fixture_character):
     opts = analyze_pairings(engine_client, Stats(**before), groups, 100, AppConfig())
     assert all(o.measured and o.dps_pct > 1 for o in opts)
     assert engine_client.request("stats") == before  # conditions left switched off
+
+
+class LockingEngine(FakeEngine):
+    """Serialises requests like EngineClient; another thread probes the engine while
+    the first condition is switched on."""
+
+    def __init__(self, gains):
+        super().__init__(gains)
+        self._lock = threading.RLock()
+        self.conditions = set()
+        self.seen = []
+        self.probe = None
+
+    def exclusive(self):
+        return self._lock
+
+    def request(self, cmd, timeout=None, **args):
+        with self._lock:
+            if cmd == "probe":
+                self.calls.append((cmd, args))
+                self.seen.append(set(self.conditions))
+                return {}
+            if cmd == "set_condition":
+                (self.conditions.add if args["value"] else self.conditions.discard)(args["var"])
+                if args["value"] and self.probe is None:
+                    self.probe = threading.Thread(target=self.request, args=("probe",))
+                    self.probe.start()
+                    time.sleep(0.1)  # the probe would run now if the lock were free
+            return super().request(cmd, timeout, **args)
+
+
+def test_other_threads_wait_until_the_condition_is_restored():
+    eng = LockingEngine({})
+    analyze_pairings(eng, BASE, [], 100, AppConfig())
+    eng.probe.join(5)
+    assert eng.seen == [set()]
+    first = next(i for i, (c, _) in enumerate(eng.calls) if c == "set_condition")
+    assert eng.calls[first + 1][0] == "set_condition"  # nothing slipped in between

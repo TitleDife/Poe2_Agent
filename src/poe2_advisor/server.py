@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -219,6 +219,8 @@ def create_app(service: Any) -> FastAPI:
         layout = service.tree_layout()
         if layout is None:
             raise HTTPException(503, "tree not ready")
+        if "error" in layout:  # the engine could not build it: retried on the next analysis
+            return JSONResponse({"error": layout["error"]}, status_code=500)
         raw, gz = layout_bytes.get(layout)
         headers = {"Cache-Control": "no-store", "Vary": "Accept-Encoding"}
         if "gzip" in request.headers.get("accept-encoding", "").lower():

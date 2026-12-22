@@ -286,3 +286,11 @@ def test_tree_assets_absolute_paths_are_404(svc, assets, tmp_path):
                 "sub/../../secret.txt"):
         assert server.asset_file(assets, raw) is None, raw
     assert server.asset_file(assets, "sub/x.png") == (assets / "sub" / "x.png").resolve()
+
+
+def test_tree_layout_engine_failure_is_500(svc):
+    svc.layout = {"error": "โหลดต้นไม้ไม่สำเร็จ"}
+    with local_client(svc) as client:
+        res = client.get("/api/tree/layout")
+    assert res.status_code == 500
+    assert res.json() == {"error": "โหลดต้นไม้ไม่สำเร็จ"}

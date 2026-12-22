@@ -30,11 +30,13 @@ CONDITIONS: list[tuple[str, str, list[str]]] = [
 
 
 def _measure(engine: Any, var: str) -> Stats:
-    """DPS with the condition on; the condition is always switched off again."""
-    try:
-        return Stats(**engine.request("set_condition", var=var, value=True))
-    finally:
-        engine.request("set_condition", var=var, value=False)
+    """DPS with the condition on; the condition is always switched off again. Other
+    threads (tree node evaluations) never see the engine with the condition on."""
+    with engine.exclusive():
+        try:
+            return Stats(**engine.request("set_condition", var=var, value=True))
+        finally:
+            engine.request("set_condition", var=var, value=False)
 
 
 def _candidates(tags: list[str], owned: dict[str, set[str]], obtainable: list[dict]) -> list[str]:

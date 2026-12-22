@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import json
 import queue
 import subprocess
@@ -98,6 +99,13 @@ class EngineClient:
             self._kill()
 
     # -- requests --------------------------------------------------------
+
+    @contextlib.contextmanager
+    def exclusive(self):
+        """Hold the engine for several requests: other threads' requests wait until the
+        block ends (for temporary settings that a later request switches back)."""
+        with self._lock:
+            yield
 
     def request(self, cmd: str, timeout: float | None = None, **args: Any) -> Any:
         """Run one bridge command. Raises EngineTimeout (worker restarted) or EngineError."""

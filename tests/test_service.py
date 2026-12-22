@@ -1,3 +1,4 @@
+import contextlib
 import json
 import threading
 import time
@@ -49,6 +50,9 @@ class FakeEngine:
         self.current = None
         self.started = False
         self.eval_gate = None  # Event: tree_eval waits on it (after eval_entered is set)
+        self.tree_state_answer = {"allocated": [3, 1, 2], "granted": [], "points_used": 2,
+                                  "points_total": None, "class_start": 1, "ascendancy": None}
+        self.layout_error = False
         self.eval_entered = threading.Event()
 
     def start(self):
@@ -57,6 +61,9 @@ class FakeEngine:
 
     def close(self):
         pass
+
+    def exclusive(self):
+        return contextlib.nullcontext()
 
     def request(self, cmd, timeout=None, **args):
         self.sent.append((cmd, args))
@@ -68,7 +75,8 @@ class FakeEngine:
             if gate is not None:
                 gate.wait(5)
             self.current = info
-            return {"class_name": "Shadow", "ascendancy": None, "level": info.get("level", 42)}
+            return {"class_name": "Shadow", "ascendancy": info.get("ascendancy"),
+                    "level": info.get("level", 42)}
         if cmd == "list_skills":
             return _groups(self.current["dps"], self.current["dps"] / 2)
         if cmd == "stats":
@@ -76,10 +84,13 @@ class FakeEngine:
         if cmd in ("set_preset", "set_main_skill"):
             return {}
         if cmd == "tree_state":
-            return {"allocated": [3, 1, 2], "granted": [], "points_used": 2,
-                    "points_total": None, "class_start": 1, "ascendancy": None}
+            if "tree_state" in self.current:
+                return self.current["tree_state"]
+            return self.tree_state_answer
         if cmd == "tree_layout":
-            return {"version": "1_0", "nodes": [{"id": 1}], "connections": [], "groups": []}
+            if self.layout_error:
+                raise EngineError("boom")
+            return {"version": "1_0", "ascendancy": self.current.get("ascendancy"), "nodes": [{"id": 1}], "connections": [], "groups": []}
         if cmd == "tree_eval":
             self.eval_entered.set()
             if self.eval_gate is not None:
@@ -734,3 +745,54 @@ def test_tree_eval_during_analysis_keeps_results(harness, monkeypatch):
     final = h.wait(lambda s: s["status"] == "ready")
     assert [o["gem_name"] for o in final["supports"]] == ["Brutality"]
     assert final["passives"] and final["pairings"] and final["warnings"] == []
+
+
+def test_tree_layout_keeps_only_the_latest_entry(harness, tmp_path):
+    b = tmp_path / "b.xml"
+    b.write_text("<b/>", encoding="utf-8")
+    h = harness()
+    h.files[str(b)] = {"dps": 50.0, "level": 30, "ascendancy": "Assassin"}
+    h.service.start()
+    h.wait(lambda s: s["status"] == "ready")
+    assert h.service.tree_layout()["ascendancy"] is None
+    h.service.select_source("build", b)
+    h.wait(lambda s: s["status"] == "ready" and s["source"] == "build:b.xml")
+    assert h.service.tree_layout()["ascendancy"] == "Assassin"
+    assert len(h.service._layout_cache) == 1
+    h.service.select_source("character", None)
+    h.wait(lambda s: s["status"] == "ready" and s["source"] == "character")
+    assert h.service.tree_layout()["ascendancy"] is None
+    assert [c for c, _ in h.engine.sent].count("tree_layout") == 3
+
+
+def test_tree_layout_failure_is_cached_and_reported(harness):
+    h = harness()
+    h.service.start()
+    h.wait(lambda s: s["status"] == "ready")
+    h.engine.layout_error = True
+    assert h.service.tree_layout() == {"error": service_mod.MSG_TREE_LAYOUT}
+    assert h.service.tree_layout() == {"error": service_mod.MSG_TREE_LAYOUT}
+    assert [c for c, _ in h.engine.sent].count("tree_layout") == 1
+    h.engine.layout_error = False
+    h.service.set_preset("mapping")  # a new analysis tries again
+    h.wait(lambda s: s["status"] == "ready" and s["preset"] == "mapping")
+    assert h.service.tree_layout()["version"] == "1_0"
+
+
+def test_fallback_warning_kept_on_error_states(harness, tmp_path):
+    h = harness(prepare_assets=lambda runtime, version, data_dir: None)
+    h.service.start()
+    h.wait(lambda s: s["tree"]["assets"] == "fallback")
+    h.service.select_source("build", tmp_path / "missing.xml")
+    err = h.wait(lambda s: s["status"] == "error")
+    assert err["warnings"] == ["ไม่พบไฟล์บิลด์ที่เลือก", service_mod.MSG_TREE_FALLBACK]
+
+
+@pytest.mark.parametrize("answer", [None, [1, 2], "x"])
+def test_odd_tree_state_answer_keeps_tree_empty(harness, answer):
+    h = harness()
+    h.files[str(h.root / "poe_api_response.json")]["tree_state"] = answer
+    h.service.start()
+    final = h.wait(lambda s: s["status"] == "ready")
+    assert final["tree"]["allocated"] == [] and final["tree"]["class_start"] is None
+    assert final["supports"] and final["warnings"] == []

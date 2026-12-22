@@ -51,6 +51,7 @@ MSG_HUNG_SKIPPED = "ข้าม support ที่คำนวณค้าง {n
 MSG_TREE_FALLBACK = "แปลงรูปต้นไม้ไม่สำเร็จ — แสดงแบบเรียบ"
 MSG_TREE_NOT_READY = "ยังวิเคราะห์ตัวละครไม่เสร็จ — ลองใหม่อีกครั้ง"
 MSG_TREE_EVAL = "คำนวณ passive นี้ไม่สำเร็จ"
+MSG_TREE_LAYOUT = "โหลดต้นไม้ไม่สำเร็จ"
 SOURCE_COPY = "current_source"
 # States whose character is the one loaded in the engine for the current generation.
 _LOADED_STATUSES = ("analyzing", "ready")
@@ -96,6 +97,10 @@ class _GenerationEngine:
     def request(self, cmd: str, timeout: float | None = None, **args: Any) -> Any:
         self._service._check(self._gen)
         return self._engine.request(cmd, timeout, **args)
+
+    def exclusive(self) -> Any:
+        """Hold the engine across several requests (see EngineClient.exclusive)."""
+        return self._engine.exclusive()
 
 
 class _Failed(Exception):
@@ -143,7 +148,10 @@ class AnalysisService:
         self._assets_thread: threading.Thread | None = None
         self._assets_status = "pending"  # "pending" | "ok" | "fallback"
         self._assets_dir: Path | None = None
-        self._layout_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        # Only the latest layout: {key: layout}. A failure is kept as {key: None} until
+        # the next generation, so the page gets an error instead of retrying for ever.
+        self._layout_cache: dict[tuple[Any, ...], dict[str, Any] | None] = {}
+        self._layout_failed_gen: int | None = None
         self._eval_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._state: dict[str, Any] = self._blank_state("starting")
 
@@ -247,40 +255,51 @@ class AnalysisService:
             return self._assets_dir
 
     def _loaded(self) -> tuple[Any, int, dict[str, Any]] | None:
-        """(engine, generation, state) when the engine holds the current state's character."""
+        """(engine, generation, {character, preset, main_skill}) when the engine holds
+        the current state's character; the dict is a copy."""
         with self._lock:
             state = self._state
             if (self._engine is None or self._stopping or state["character"] is None
                     or state["status"] not in _LOADED_STATUSES):
                 return None
-            return self._engine, self._gen, state
+            current = {"character": dict(state["character"]), "preset": state["preset"],
+                       "main_skill": state["main_skill"]}
+            return self._engine, self._gen, current
 
     def tree_layout(self) -> dict[str, Any] | None:
-        """PoB2's tree layout for the current character; None until the engine is ready.
+        """PoB2's tree layout for the current character; None until the engine is ready,
+        {"error": <Thai>} when the engine could not build it (retried next generation).
 
         Called from request threads: the engine client serialises requests, so this only
-        waits for the worker's current request. Cached per (PoB2 version, class, ascendancy).
+        waits for the worker's current request. The latest (PoB2 version, class,
+        ascendancy) is cached.
         """
         loaded = self._loaded()
         if loaded is None:
             return None
-        engine, gen, state = loaded
-        character = state["character"]
+        engine, gen, current = loaded
+        character = current["character"]
         key = (self._pob.version if self._pob else None, character["class_name"],
                character["ascendancy"])
         with self._lock:
-            cached = self._layout_cache.get(key)
-        if cached is not None:
-            return cached
+            if key in self._layout_cache:
+                cached = self._layout_cache[key]
+                if cached is not None:
+                    return cached
+                if self._layout_failed_gen == gen:
+                    return {"error": MSG_TREE_LAYOUT}
         try:
             layout = engine.request("tree_layout")
         except Exception:
             log.exception("tree_layout failed")
-            return None
+            layout = None
         with self._lock:
             if gen != self._gen:
                 return None  # the engine may have loaded another character meanwhile
-            self._layout_cache[key] = layout
+            self._layout_cache = {key: layout}
+            if layout is None:
+                self._layout_failed_gen = gen
+                return {"error": MSG_TREE_LAYOUT}
         return layout
 
     def tree_eval(self, node_id: int) -> dict[str, Any]:
@@ -292,8 +311,8 @@ class AnalysisService:
         loaded = self._loaded()
         if loaded is None:
             return {"error": MSG_TREE_NOT_READY}
-        engine, gen, state = loaded
-        key = (gen, state["preset"], state["main_skill"], node_id)
+        engine, gen, current = loaded
+        key = (gen, current["preset"], current["main_skill"], node_id)
         with self._lock:
             cached = self._eval_cache.get(key)
         if cached is not None:
@@ -334,11 +353,8 @@ class AnalysisService:
             self._assets_status = "ok" if folder is not None else "fallback"
             if self._stopping:
                 return
-            changes: dict[str, Any] = {
-                "tree": dict(self._state["tree"], assets=self._assets_status)}
-            if folder is None and MSG_TREE_FALLBACK not in self._state["warnings"]:
-                changes["warnings"] = self._state["warnings"] + [MSG_TREE_FALLBACK]
-            self._update(**changes)
+            # _emit adds the fallback warning
+            self._update(tree=dict(self._state["tree"], assets=self._assets_status))
 
     # -- triggers --------------------------------------------------------
 
@@ -442,9 +458,10 @@ class AnalysisService:
             kind, path, preset = self._source_kind, self._source_path, self._preset
         assert path is not None
         source = "character" if kind == "character" else f"build:{path.name}"
-        fresh = self._blank_state("loading")
-        fresh.update(source=source, preset=preset)
-        self._replace(gen, fresh)
+        with self._lock:  # the blank tree carries the current assets status
+            fresh = self._blank_state("loading")
+            fresh.update(source=source, preset=preset)
+            self._replace(gen, fresh)
         engine = _GenerationEngine(self, gen, self._engine)
         try:
             if not path.is_file():
@@ -520,6 +537,9 @@ class AnalysisService:
             self._check(gen)
             return tree
         self._check(gen)
+        if not isinstance(raw, dict):
+            log.error("tree_state answered %r", type(raw).__name__)
+            return tree
         tree.update({k: raw.get(k) for k in (
             "allocated", "granted", "points_used", "points_total", "class_start", "ascendancy")})
         tree["allocated"] = list(tree["allocated"] or [])
@@ -636,10 +656,8 @@ class AnalysisService:
     # -- state -----------------------------------------------------------
 
     def _blank_state(self, status: str) -> dict[str, Any]:
-        fallback = self._assets_status == "fallback"
         return {
-            "status": status, "warnings": [MSG_TREE_FALLBACK] if fallback else [],
-            "source": self._source_label(),
+            "status": status, "warnings": [], "source": self._source_label(),
             "updated_at": _now(), "preset": self._preset,
             "character": None, "main_skill": None, "skills": [], "stats": None,
             "supports": [], "pairings": [], "passives": [],
@@ -671,6 +689,9 @@ class AnalysisService:
 
     def _emit(self) -> None:
         self._state["updated_at"] = _now()
+        warnings = self._state["warnings"]
+        if self._assets_status == "fallback" and MSG_TREE_FALLBACK not in warnings:
+            self._state["warnings"] = warnings + [MSG_TREE_FALLBACK]
         snapshot = copy.deepcopy(self._state)
         try:
             self.publish(snapshot)
