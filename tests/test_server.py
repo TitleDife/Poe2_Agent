@@ -324,3 +324,17 @@ def test_web_code_never_uses_inner_html():
         text = (server.WEB_DIR / name).read_text(encoding="utf-8")
         assert "innerHTML" not in text and "outerHTML" not in text, name
         assert "insertAdjacentHTML" not in text and "document.write" not in text, name
+
+
+def test_static_files_are_revalidated(svc):
+    # Without a Cache-Control the browser may keep an old app.js/tree.js after an update.
+    with local_client(svc) as client:
+        for path in ("/static/app.js", "/static/tree.js", "/static/style.css"):
+            res = client.get(path)
+            assert res.status_code == 200
+            assert res.headers["cache-control"] == "no-cache", path
+            assert "etag" in res.headers
+            again = client.get(path, headers={"if-none-match": res.headers["etag"]})
+            assert again.status_code == 304
+            assert again.headers["cache-control"] == "no-cache", path
+        assert "no-store" in client.get("/").headers["cache-control"]

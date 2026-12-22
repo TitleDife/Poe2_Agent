@@ -76,7 +76,7 @@ const PassiveTree = (() => {
   let highlights = [];       // [{color, ids:Set, path:Path2D}]
 
   // view (screen = tree * scale + t, CSS pixels)
-  const view = { scale: 0.1, tx: 0, ty: 0, w: 0, h: 0, minScale: 0.01 };
+  const view = { scale: 0.1, tx: 0, ty: 0, w: 0, h: 0, dpr: 1, minScale: 0.01 };
   let fitted = false;
   let pendingFocus = null;
   let focusPath = null;      // {ids, color} from `ดู` / `ดูบนต้นไม้`
@@ -137,8 +137,24 @@ const PassiveTree = (() => {
   // A sheet as a decoded bitmap, once loaded; starts loading it on first use (lazily,
   // so only sheets that drawn sprites need are fetched). An ImageBitmap keeps its
   // pixels: an off-page Image may drop its decoded copy and decode the PNG (up to
-  // 15 MB) again on a later draw. Single images wider than MAX_BITMAP_PX are reduced.
+  // 15 MB) again on a later draw.
   const MAX_BITMAP_PX = 2048;
+
+  // Bitmap scale for a loaded file. Only a single big image (class/BGTree art: a
+  // manifest "images" file, or a file that is exactly one sprite) is reduced to
+  // MAX_BITMAP_PX to save memory. Sprite sheets always keep full resolution: the
+  // pre-scaled sprite copies sample them, and icons must stay sharp up close.
+  function bitmapScale(file, man, w, h) {
+    const big = Math.max(w, h);
+    if (big <= MAX_BITMAP_PX || !man) return 1;
+    let single = Object.values(man.images || {}).includes(file);
+    if (!single) {
+      const rects = Object.values(man.sprites || {}).filter((sp) => sp.sheet === file);
+      single = rects.length > 0
+        && rects.every((sp) => sp.x === 0 && sp.y === 0 && sp.w === w && sp.h === h);
+    }
+    return single ? MAX_BITMAP_PX / big : 1;
+  }
 
   function sheetImage(file) {
     let entry = sheets.get(file);
@@ -150,8 +166,7 @@ const PassiveTree = (() => {
       img.src = assetUrl(file);
       img.decode()
         .then(() => {
-          const big = Math.max(img.naturalWidth, img.naturalHeight);
-          const k = big > MAX_BITMAP_PX ? MAX_BITMAP_PX / big : 1;
+          const k = bitmapScale(file, manifest, img.naturalWidth, img.naturalHeight);
           const opts = k < 1 ? { resizeWidth: Math.round(img.naturalWidth * k),
             resizeHeight: Math.round(img.naturalHeight * k), resizeQuality: "high" } : {};
           return createImageBitmap(img, opts).then((bitmap) => {
@@ -468,6 +483,7 @@ const PassiveTree = (() => {
     const h = box.clientHeight;
     if (!w || !h) return;
     const dpr = window.devicePixelRatio || 1;
+    view.dpr = dpr;
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
@@ -620,7 +636,8 @@ const PassiveTree = (() => {
 
   function draw() {
     if (!ctx || !view.w) return;
-    const dpr = window.devicePixelRatio || 1;
+    if ((window.devicePixelRatio || 1) !== view.dpr) resize(); // also caught by watchPixelRatio
+    const dpr = view.dpr;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = "#08090b";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -1103,15 +1120,29 @@ const PassiveTree = (() => {
     requestDraw();
   }
 
+  // Moving the window to a screen with another pixel ratio: size the canvas and redraw
+  // the scene for it. The media query matches one ratio, so it is renewed each change.
+  function watchPixelRatio() {
+    if (!window.matchMedia) return;
+    const query = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    query.addEventListener("change", () => {
+      scene.valid = false;
+      if (visible) resize();
+      watchPixelRatio();
+    }, { once: true });
+  }
+
   function init() {
     canvas = $("tree-canvas");
     ctx = canvas.getContext("2d");
     bindPointer();
     new ResizeObserver(() => { if (visible) resize(); }).observe($("tree-view"));
+    watchPixelRatio();
     $("tree-recenter").addEventListener("click", () => { focusPath = null; buildHighlights(); fitAllocated(); });
     $("tree-show-paths").addEventListener("change", () => { buildHighlights(); requestDraw(); });
     renderPanel();
   }
 
-  return { init, setState, setVisible, showPath };
+  // _bitmapScale: exposed for tests/test_tree_js.py only.
+  return { init, setState, setVisible, showPath, _bitmapScale: bitmapScale };
 })();

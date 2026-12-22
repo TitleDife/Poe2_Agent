@@ -99,6 +99,15 @@ class LocalOnly:
         await self.app(scope, receive, send)
 
 
+class RevalidatedStatic(StaticFiles):
+    """Dashboard files: always revalidated (ETag), so an update shows on a normal reload."""
+
+    async def get_response(self, path: str, scope: Any) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 class MainSkillBody(BaseModel):
     index: int
 
@@ -171,7 +180,7 @@ def create_app(service: Any) -> FastAPI:
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(LocalOnly, port=service.config.port)
-    app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+    app.mount("/static", RevalidatedStatic(directory=WEB_DIR), name="static")
 
     @app.get("/")
     def index() -> FileResponse:
