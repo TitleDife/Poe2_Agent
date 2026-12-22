@@ -94,3 +94,4 @@ class Explanation(_Model):
     # keys: supports, pairings, passives; item: {title, why, pros, cons, option_ref}
     sections: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     message: str | None = None
+    tree_summary: str | None = None  # 1-2 Thai sentences on where the passive tree is heading

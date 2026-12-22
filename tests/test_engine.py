@@ -338,6 +338,9 @@ def test_tree_state_matches_character(engine_client, fixture_character):
     assert state["ascendancy"] == summary["ascendancy"]
     assert 0 < state["points_used"] <= len(state["allocated"])
     assert state["points_total"] is None or state["points_total"] >= state["points_used"]
+    for key in ("allocated_notables", "allocated_keystones"):
+        assert all(isinstance(n, str) and n for n in state[key])
+    assert state["allocated_notables"] == sorted(state["allocated_notables"])
 
 
 @pytest.mark.engine

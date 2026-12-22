@@ -685,8 +685,17 @@ end
 function commands.tree_state()
 	local spec = build.spec
 	local allocated = {}
-	for id in pairs(spec.allocNodes) do allocated[#allocated + 1] = id end
+	local notables, keystones = {}, {}
+	for id, node in pairs(spec.allocNodes) do
+		allocated[#allocated + 1] = id
+		if node.name and node.name ~= "" then
+			if node.type == "Notable" then notables[#notables + 1] = node.name
+			elseif node.type == "Keystone" then keystones[#keystones + 1] = node.name end
+		end
+	end
 	table.sort(allocated)
+	table.sort(notables)
+	table.sort(keystones)
 	local class = spec.tree.classes[spec.curClassId]
 	local used = spec:CountAllocNodes()
 	local granted = {}
@@ -697,6 +706,7 @@ function commands.tree_state()
 	table.sort(granted)
 	-- PoB2 only knows the level-100 maximum, not the points this character has.
 	return { allocated = allocated, granted = granted, points_used = used, points_total = json.null,
+		allocated_notables = notables, allocated_keystones = keystones,
 		class_start = orNull(class and class.startNodeId), ascendancy = summary().ascendancy }
 end
 

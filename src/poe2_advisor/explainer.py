@@ -112,6 +112,11 @@ def _strip_names(analysis: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+TREE_RULE = (
+    'ถ้ามี "tree" ให้เพิ่ม "tree_summary": สรุปภาษาไทย 1-2 ประโยคว่าต้นไม้พาสซีฟของผู้เล่น'
+    "ตอนนี้กำลังไปทางไหน (จาก allocated_notables/allocated_keystones เท่านั้น)\n")
+
+
 def build_prompt(data: dict[str, Any]) -> str:
     return (
         "คุณเป็นผู้ช่วยอธิบายบิลด์ Path of Exile 2 ตอบเป็นภาษาไทย "
@@ -123,12 +128,14 @@ def build_prompt(data: dict[str, Any]) -> str:
         "- ตอบเป็น JSON เท่านั้น ไม่มีข้อความอื่น ตามรูปแบบนี้:\n"
         '{"supports":[{"title":"","why":"","pros":[""],"cons":[""],"option_ref":0}],'
         '"pairings":[...],"passives":[...]}\n'
-        "option_ref คือ index (เริ่มที่ 0) ของตัวเลือกในลิสต์ของหมวดนั้น\n\n"
+        "option_ref คือ index (เริ่มที่ 0) ของตัวเลือกในลิสต์ของหมวดนั้น\n"
+        + (TREE_RULE if "tree" in data else "") + "\n"
         "ข้อมูลวิเคราะห์:\n" + json.dumps(data, ensure_ascii=False, sort_keys=True)
     )
 
 
-def _parse_reply(text: str) -> dict[str, list[dict[str, Any]]] | None:
+def _parse_reply(text: str) -> tuple[dict[str, list[dict[str, Any]]], str | None] | None:
+    """(sections, tree_summary); a missing or invalid tree_summary never fails the rest."""
     text = text.strip()
     m = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
     if m:
@@ -147,7 +154,9 @@ def _parse_reply(text: str) -> dict[str, list[dict[str, Any]]] | None:
         sections[key] = items
     if not any(sections.values()):
         return None  # nothing explained: treat like no reply
-    return sections
+    summary = obj.get("tree_summary")
+    summary = summary.strip() if isinstance(summary, str) and summary.strip() else None
+    return sections, summary
 
 
 class Explainer:
@@ -218,10 +227,10 @@ class Explainer:
             return self._unavailable()
         if not isinstance(env, dict) or env.get("is_error") or not isinstance(env.get("result"), str):
             return self._unavailable()
-        sections = _parse_reply(env["result"])
-        if sections is None:
+        parsed = _parse_reply(env["result"])
+        if parsed is None:
             return self._unavailable()
-        exp = Explanation(status="ok", sections=sections, message=None)
+        exp = Explanation(status="ok", sections=parsed[0], message=None, tree_summary=parsed[1])
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         cache_file.write_text(json.dumps(exp.to_dict(), ensure_ascii=False), encoding="utf-8")
         return exp

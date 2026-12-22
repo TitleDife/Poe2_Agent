@@ -51,6 +51,8 @@ class FakeEngine:
         self.started = False
         self.eval_gate = None  # Event: tree_eval waits on it (after eval_entered is set)
         self.tree_state_answer = {"allocated": [3, 1, 2], "granted": [], "points_used": 2,
+                                  "allocated_notables": ["Heart of Ice"],
+                                  "allocated_keystones": ["Chaos Inoculation"],
                                   "points_total": None, "class_start": 1, "ascendancy": None}
         self.layout_error = False
         self.eval_entered = threading.Event()
@@ -108,7 +110,8 @@ class FakeEngine:
 
 
 class FakeExplainer:
-    def __init__(self, available=True, answer=True, cache=None, status="ok"):
+    def __init__(self, available=True, answer=True, cache=None, status="ok", tree_summary=None):
+        self.tree_summary = tree_summary
         self._available = available
         self.answer = answer
         self.cache = cache
@@ -127,7 +130,8 @@ class FakeExplainer:
         self.calls.append(analysis_dict)
         if self.answer:
             threading.Thread(target=on_done, args=(Explanation(status=self.status, sections={
-                "supports": [], "pairings": [], "passives": []}),), daemon=True).start()
+                "supports": [], "pairings": [], "passives": []},
+                tree_summary=self.tree_summary),), daemon=True).start()
 
 
 def _all_keys(obj):
@@ -802,3 +806,21 @@ def test_odd_tree_state_answer_keeps_tree_empty(harness, answer):
     final = h.wait(lambda s: s["status"] == "ready")
     assert final["tree"]["allocated"] == [] and final["tree"]["class_start"] is None
     assert final["supports"] and final["warnings"] == []
+
+
+def test_tree_summary_goes_into_state_and_input_has_tree_names(harness):
+    ex = FakeExplainer(tree_summary="กำลังไปทางน้ำแข็ง")
+    h = harness(explainer=ex)
+    h.service.start()
+    final = h.wait(lambda s: s["explanation"]["status"] == "ok")
+    assert final["tree"]["summary"] == "กำลังไปทางน้ำแข็ง"
+    assert ex.calls[0]["tree"] == {"allocated_notables": ["Heart of Ice"],
+                                   "allocated_keystones": ["Chaos Inoculation"],
+                                   "class": "Shadow", "ascendancy": None, "level": 42}
+
+
+def test_cached_tree_summary_is_published(harness):
+    cached = Explanation(status="ok", sections={"supports": [{"title": "t"}]}, tree_summary="สรุป")
+    h = harness(explainer=FakeExplainer(available=False, cache=cached))
+    h.service.start()
+    assert h.wait(lambda s: s["explanation"]["status"] == "ok")["tree"]["summary"] == "สรุป"

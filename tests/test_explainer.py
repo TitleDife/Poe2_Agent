@@ -186,3 +186,39 @@ def test_runner_kill_returns_promptly_with_grandchild():
     t.join(15)
     assert not t.is_alive() and time.monotonic() - t0 < 15
     assert result and result[0][0] != 0
+
+
+TREE = {"allocated_notables": ["Heart of Ice"], "allocated_keystones": ["Chaos Inoculation"],
+        "class": "Witch", "ascendancy": None, "level": 80}
+
+
+def test_prompt_has_tree_names_and_no_character_name(tmp_path):
+    r = FakeRunner(envelope(REPLY))
+    make(tmp_path, r).explain(dict(ANALYSIS, tree=TREE))
+    prompt = r.calls[0][1]
+    assert "Heart of Ice" in prompt and "Chaos Inoculation" in prompt and "tree_summary" in prompt
+    assert "SecretChar" not in prompt and "SecretAcct" not in prompt
+
+
+def test_tree_summary_parsed_and_cached(tmp_path):
+    r = FakeRunner(envelope(dict(REPLY, tree_summary="  กำลังไปทางน้ำแข็ง  ")))
+    ex = make(tmp_path, r)
+    exp = ex.explain(dict(ANALYSIS, tree=TREE))
+    assert exp.tree_summary == "กำลังไปทางน้ำแข็ง"
+    assert ex.cached(dict(ANALYSIS, tree=TREE)).tree_summary == "กำลังไปทางน้ำแข็ง"
+
+
+def test_reply_without_or_with_bad_tree_summary_still_ok(tmp_path):
+    for reply in (REPLY, dict(REPLY, tree_summary=5), dict(REPLY, tree_summary=" ")):
+        exp = make(tmp_path / str(id(reply)), FakeRunner(envelope(reply))).explain(ANALYSIS)
+        assert exp.status == "ok" and exp.tree_summary is None
+        assert exp.sections["supports"][0]["option_ref"] == 0
+
+
+def test_cache_key_includes_allocated_set(tmp_path):
+    r = FakeRunner(envelope(dict(REPLY, tree_summary="x")))
+    ex = make(tmp_path, r)
+    ex.explain(dict(ANALYSIS, tree=TREE))
+    other = dict(TREE, allocated_notables=["Heart of Ice", "Other"])
+    assert ex.cached(dict(ANALYSIS, tree=other)) is None
+    assert ex.cached(dict(ANALYSIS, tree=TREE)) is not None

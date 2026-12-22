@@ -527,7 +527,7 @@ class AnalysisService:
             self._update(gen, **{name: [o.to_dict() for o in options]}, best=best)
 
         self._update(gen, status="ready")
-        analysis = self._explain_input(character, preset, groups, main, stats, results)
+        analysis = self._explain_input(character, preset, groups, main, stats, results, tree)
         self._explain(gen, analysis)
 
     def _tree_state(self, gen: int, engine: Any) -> dict[str, Any]:
@@ -545,7 +545,10 @@ class AnalysisService:
             log.error("tree_state answered %r", type(raw).__name__)
             return tree
         tree.update({k: raw.get(k) for k in (
-            "allocated", "granted", "points_used", "points_total", "class_start", "ascendancy")})
+            "allocated", "granted", "points_used", "points_total", "class_start", "ascendancy",
+            "allocated_notables", "allocated_keystones")})
+        for key in ("allocated_notables", "allocated_keystones"):
+            tree[key] = [n for n in (tree[key] or []) if isinstance(n, str)]
         tree["allocated"] = list(tree["allocated"] or [])
         tree["granted"] = list(tree["granted"] or [])
         return tree
@@ -593,17 +596,30 @@ class AnalysisService:
 
     @staticmethod
     def _explain_input(character: CharacterSummary, preset: str, groups: list[SkillGroup],
-                       main: int, stats: Stats, results: dict[str, list[Any]]) -> dict[str, Any]:
+                       main: int, stats: Stats, results: dict[str, list[Any]],
+                       tree: dict[str, Any] | None = None) -> dict[str, Any]:
         """Class/level, game names and engine numbers only: no character, account or file name."""
         numbers = stats.to_dict()
         numbers.pop("warnings", None)
-        return {
+        data = {
             "character": character.to_dict(),
             "preset": preset,
             "main_skill": next(g.label for g in groups if g.index == main),
             "stats": numbers,
             **{name: [o.to_dict() for o in options] for name, options in results.items()},
         }
+        notables = list((tree or {}).get("allocated_notables") or [])
+        keystones = list((tree or {}).get("allocated_keystones") or [])
+        if notables or keystones:  # also part of the explanation cache key
+            data["tree"] = {"allocated_notables": notables, "allocated_keystones": keystones,
+                            "class": character.class_name, "ascendancy": character.ascendancy,
+                            "level": character.level}
+        return data
+
+    def _publish_explanation(self, gen: int, exp: Explanation) -> None:
+        with self._lock:
+            tree = dict(self._state["tree"], summary=exp.tree_summary)
+        self._update(gen, explanation=exp.to_dict(), tree=tree)
 
     def _claude_available(self) -> bool:
         """explainer.available() once (it runs `claude --version`); re-checked only
@@ -624,7 +640,7 @@ class AnalysisService:
             cached = None
         self._check(gen)
         if cached is not None:
-            self._update(gen, explanation=cached.to_dict())
+            self._publish_explanation(gen, cached)
             return
         if not self._claude_available():
             self._update(gen, explanation=_unavailable_explanation())
@@ -633,7 +649,7 @@ class AnalysisService:
         def on_done(exp: Explanation) -> None:
             if exp.status != "ok":
                 self._claude_ok = None  # a failed call: check availability again next time
-            self._update(gen, explanation=exp.to_dict())
+            self._publish_explanation(gen, exp)
 
         def on_timeout() -> None:
             with self._lock:
@@ -669,7 +685,8 @@ class AnalysisService:
             "explanation": _pending_explanation(),
             "tree": {"allocated": [], "granted": [], "points_used": None, "points_total": None,
                      "class_start": None, "ascendancy": None, "assets": self._assets_status,
-                     "assets_version": self._assets_version, "summary": None},
+                     "assets_version": self._assets_version, "summary": None,
+                     "allocated_notables": [], "allocated_keystones": []},
         }
 
     def _source_label(self) -> str:
