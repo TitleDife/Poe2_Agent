@@ -266,3 +266,11 @@ def test_support_add_is_fast(engine_client, fixture_character):
         engine_client.request("support_add", group=group["index"], gem_id=candidate["gem_id"],
                               replace_index=None)
     assert (time.perf_counter() - start) / 20 < 0.3
+
+
+@pytest.mark.engine
+def test_character_groups_carry_support_socket_counts(engine_client, fixture_character):
+    group, groups = _blade_of_night(engine_client, fixture_character)
+    assert group["support_slots"] == 3  # 3 sockets on the gem, 3 supports socketed
+    assert sum(1 for gem in group["gems"] if gem["is_support"]) == 3
+    assert any(g["support_slots"] is not None for g in groups if g["index"] != group["index"])

@@ -26,7 +26,9 @@ class SkillGroup(_Model):
     label: str  # active gem names joined by " + "
     gems: list[Gem]
     dps: float  # CombinedDPS with this group as the main skill
-    support_slots: int | None  # None: PoB2 does not expose per-group socket counts
+    # Support sockets on the active gem, from the PoE API character file; None for
+    # build XML sources and unmatched groups (PoB2 has no per-group socket count).
+    support_slots: int | None
 
 
 @dataclass
@@ -62,6 +64,7 @@ class SupportOption(_Model):
     move_from_loss_pct: float | None
     conflict: bool
     lineage: bool
+    needs_socket: bool = False  # an "add" whose free socket is unknown (Jeweller's Orb)
 
 
 @dataclass

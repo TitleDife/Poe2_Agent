@@ -74,6 +74,22 @@ local function gemInfo(gem)
 	}
 end
 
+-- Support socket count per active skill gem name, from the last character
+-- import (PoE API character.skills[].sockets). Empty for build XML sources:
+-- PoB2 itself has no per-group socket count.
+local socketCounts = {}
+
+local function readSocketCounts(char)
+	local counts = {}
+	for _, skill in ipairs(char.skills or {}) do
+		local name = skill.typeLine or skill.baseType
+		if name and type(skill.sockets) == "table" then
+			counts[name] = math.max(counts[name] or 0, #skill.sockets)
+		end
+	end
+	return counts
+end
+
 local function groupInfo(index, group)
 	local gems, active = {}, {}
 	for _, gem in ipairs(group.gemList or {}) do
@@ -86,7 +102,7 @@ local function groupInfo(index, group)
 		label = table.concat(active, " + "),
 		gems = gems,
 		dps = 0,
-		support_slots = json.null, -- PoB2 0.27 has no per-group socket count
+		support_slots = orNull(active[1] and socketCounts[active[1]]),
 	}
 end
 
@@ -118,6 +134,7 @@ function commands.load_character(args)
 	local char = decoded.character or decoded
 	newBuild()
 	currentBuild()
+	socketCounts = readSocketCounts(char)
 	build.importTab:ImportPassiveTreeAndJewels(char)
 	build.calcsTab:BuildOutput()
 	build.importTab:ImportItemsAndSkills(char)
@@ -129,6 +146,7 @@ end
 function commands.load_build_xml(args)
 	loadBuildFromXML(readFile(args.path), args.path)
 	currentBuild()
+	socketCounts = {}
 	recalc()
 	return summary()
 end
