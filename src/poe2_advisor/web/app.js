@@ -308,10 +308,24 @@ function render() {
   renderHeader();
   renderSkills();
   for (const card of document.querySelectorAll(".card")) renderCard(card);
-  PassiveTree.setState(state);
+  treeCall("setState", state);
 }
 
 // ---------- tabs ----------
+
+// The tree tab must never break the main tab: its calls are isolated, and after a
+// failed init it is left alone.
+let treeOk = false;
+
+function treeCall(name, ...args) {
+  if (!treeOk && name !== "init") return;
+  try {
+    PassiveTree[name](...args);
+    if (name === "init") treeOk = true;
+  } catch (e) {
+    console.error("tree", name, e);
+  }
+}
 
 function showTab(name) {
   const tree = name === "tree";
@@ -322,13 +336,13 @@ function showTab(name) {
   document.getElementById("tab-main").hidden = tree;
   document.getElementById("tab-tree").hidden = !tree;
   document.body.classList.toggle("tree-mode", tree);
-  PassiveTree.setVisible(tree);
+  treeCall("setVisible", tree);
 }
 
 // Used by the passive cards' `ดูบนต้นไม้`: switch tab and fit the view to the path.
 window.showTreePath = (nodeIds) => {
   showTab("tree");
-  PassiveTree.showPath(nodeIds);
+  treeCall("showPath", nodeIds);
 };
 
 async function loadBuilds() {
@@ -358,7 +372,6 @@ function connect() {
 }
 
 function init() {
-  PassiveTree.init();
   for (const b of document.querySelectorAll(".tabs button")) {
     b.addEventListener("click", () => showTab(b.dataset.tab));
   }
@@ -374,6 +387,7 @@ function init() {
   }
   const select = document.getElementById("source");
   select.addEventListener("focus", loadBuilds);
+  treeCall("init"); // after the main tab is wired: a tree failure leaves it working
   select.addEventListener("change", () => {
     const v = select.value;
     if (v === "character") post("/api/source", { kind: "character" });

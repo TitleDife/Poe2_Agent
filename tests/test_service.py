@@ -633,7 +633,10 @@ def test_tree_state_is_published_with_first_numbers(harness, tmp_path):
     assert first["tree"]["summary"] is None
     cmds = [c for c, _ in h.engine.sent]
     assert cmds[cmds.index("stats") + 1] == "tree_state"
+    assert first["tree"]["assets_version"] is None  # nothing converted yet
     _wait_until(lambda: h.last()["tree"]["assets"] == "ok")
+    # the art's cache key: the PoB2 version the art was converted from
+    assert h.last()["tree"]["assets_version"] == "0.27.0"
     assert h.service.tree_assets_dir() == tmp_path / "assets"
     assert h.assets_calls == [(tmp_path / "runtime", "0.27.0", h.config.data_dir)]
     assert final["warnings"] == []
@@ -641,6 +644,9 @@ def test_tree_state_is_published_with_first_numbers(harness, tmp_path):
     h.service.set_preset("mapping")
     again = h.wait(lambda s: s["status"] == "ready" and s["preset"] == "mapping")
     assert again["tree"]["assets"] == "ok" and len(h.assets_calls) == 1
+    assert again["tree"]["assets_version"] == "0.27.0"
+    assert all(s["tree"]["assets_version"] == "0.27.0" for s in h.published
+               if s["preset"] == "mapping")
 
 
 def test_tree_assets_fallback_warning(harness):

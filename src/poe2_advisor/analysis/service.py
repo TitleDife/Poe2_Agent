@@ -148,6 +148,7 @@ class AnalysisService:
         self._assets_thread: threading.Thread | None = None
         self._assets_status = "pending"  # "pending" | "ok" | "fallback"
         self._assets_dir: Path | None = None
+        self._assets_version: str | None = None  # PoB2 version of the converted art (cache key)
         # Only the latest layout: {key: layout}. A failure is kept as {key: None} until
         # the next generation, so the page gets an error instead of retrying for ever.
         self._layout_cache: dict[tuple[Any, ...], dict[str, Any] | None] = {}
@@ -351,10 +352,12 @@ class AnalysisService:
         with self._lock:
             self._assets_dir = folder
             self._assets_status = "ok" if folder is not None else "fallback"
+            self._assets_version = version if folder is not None else None
             if self._stopping:
                 return
             # _emit adds the fallback warning
-            self._update(tree=dict(self._state["tree"], assets=self._assets_status))
+            self._update(tree=dict(self._state["tree"], assets=self._assets_status,
+                                   assets_version=self._assets_version))
 
     # -- triggers --------------------------------------------------------
 
@@ -485,6 +488,7 @@ class AnalysisService:
         tree = self._tree_state(gen, engine)
         with self._lock:  # the asset thread may have finished meanwhile
             tree["assets"] = self._assets_status
+            tree["assets_version"] = self._assets_version
             self._update(gen, status="analyzing", character=character.to_dict(),
                          main_skill=main, skills=[g.to_dict() for g in groups],
                          stats=stats.to_dict(), tree=tree)
@@ -665,7 +669,7 @@ class AnalysisService:
             "explanation": _pending_explanation(),
             "tree": {"allocated": [], "granted": [], "points_used": None, "points_total": None,
                      "class_start": None, "ascendancy": None, "assets": self._assets_status,
-                     "summary": None},
+                     "assets_version": self._assets_version, "summary": None},
         }
 
     def _source_label(self) -> str:

@@ -13,6 +13,8 @@ const PassiveTree = (() => {
     notReady: "รอวิเคราะห์ตัวละครให้เสร็จก่อน",
     layoutError: "โหลดต้นไม้ไม่สำเร็จ",
     evalError: "คำนวณ passive นี้ไม่สำเร็จ",
+    evalStale: "ตัวละครเปลี่ยนระหว่างคำนวณ — คลิกจุดนี้อีกครั้ง",
+    evalNoAnalysis: "วิเคราะห์ตัวละครไม่สำเร็จ — ยังคำนวณจุดนี้ไม่ได้",
     points: (used, total) => `แต้มที่ใช้ ${used === null || used === undefined ? "—" : used}`
       + (total ? `/${total}` : ""),
     preset: (name) => `preset: ${name}`,
@@ -39,13 +41,18 @@ const PassiveTree = (() => {
   const PLAIN_R = { normal: 28, attribute: 28, notable: 48, keystone: 76, jewel: 48,
     ascendancy: 36, ascendancy_start: 50, class_start: 70 };
   const DOT_TYPES = new Set(["normal", "attribute"]);
+  const LIVE_STATUSES = new Set(["starting", "loading", "analyzing", "ready"]);
   const LOD_SCALE = 0.09;   // below this zoom, normal nodes are dots without icons
   const MAX_SCALE = 1.5;
   const FOCUS_MAX_SCALE = 0.35;
+  const SCENE_MARGIN = 0.5;  // cached scene reaches this fraction of the view beyond each edge
+  const SETTLE_MS = 120;     // re-render the cached scene after zoom/pan input stops this long
   const STATS = [["DPS", "combined_dps"], ["EHP", "total_ehp"], ["Life", "life"]];
 
   let canvas = null;
   let ctx = null;
+  let dc = null;             // context the scene drawing functions draw into
+  let drawScale = 1;         // device pixels per tree unit while drawing the scene
   let state = null;          // last app state
   let visible = false;
 
@@ -66,8 +73,6 @@ const PassiveTree = (() => {
   let allocSet = new Set();
   let grantedSet = new Set();
   let allocKey = null;
-  let dimPath = null;
-  let litPath = null;
   let highlights = [];       // [{color, ids:Set, path:Path2D}]
 
   // view (screen = tree * scale + t, CSS pixels)
@@ -76,6 +81,12 @@ const PassiveTree = (() => {
   let pendingFocus = null;
   let focusPath = null;      // {ids, color} from `ดู` / `ดูบนต้นไม้`
   let drawQueued = false;
+  // The static scene (art, lines, nodes, highlights) is drawn into an offscreen canvas
+  // at one scale with a margin; frames only blit it (scaled while a wheel zoom runs).
+  const scene = { canvas: null, ctx: null, scale: 0, ox: 0, oy: 0, cw: 0, ch: 0, valid: false };
+  let zooming = false;
+  let settleTimer = null;
+  let artTimer = null;
 
   // interaction / evaluation
   let hoverId = null;
@@ -87,13 +98,17 @@ const PassiveTree = (() => {
   let evalWaiting = false;   // re-ask when the analysis is ready again
   let staleTries = 0;
   let drag = null;
+  let tipSize = { w: 0, h: 0 };
 
   const $ = (id) => document.getElementById(id);
 
   // ---------- art ----------
 
+  // Cache key: the PoB2 version the art was converted from, plus the tree data version.
   function assetUrl(file) {
-    return `/tree-assets/${encodeURIComponent(file)}?v=${encodeURIComponent(L ? L.version : "")}`;
+    const pob = (state && state.tree && state.tree.assets_version) || "";
+    const v = `${pob}_${L ? L.version : ""}`;
+    return `/tree-assets/${encodeURIComponent(file)}?v=${encodeURIComponent(v)}`;
   }
 
   function plainMode() {
@@ -109,51 +124,136 @@ const PassiveTree = (() => {
         manifest = { sprites: m.sprites || {}, images: m.images || {} };
         manifestState = "ok";
         renderBar();
-        requestDraw();
+        invalidateScene();
       })
       .catch((e) => {
         console.error("tree manifest", e);
         manifestState = "failed";
         renderBar();
-        requestDraw();
+        invalidateScene();
       });
   }
 
-  // The image of a sheet once decoded; starts loading it on first use (lazily,
-  // so only sheets that drawn sprites need are fetched).
+  // A sheet as a decoded bitmap, once loaded; starts loading it on first use (lazily,
+  // so only sheets that drawn sprites need are fetched). An ImageBitmap keeps its
+  // pixels: an off-page Image may drop its decoded copy and decode the PNG (up to
+  // 15 MB) again on a later draw. Single images wider than MAX_BITMAP_PX are reduced.
+  const MAX_BITMAP_PX = 2048;
+
   function sheetImage(file) {
     let entry = sheets.get(file);
     if (!entry) {
-      entry = { img: new Image(), ok: false, failed: false };
+      entry = { bitmap: null, k: 1, ok: false, failed: false };
       sheets.set(file, entry);
-      entry.img.decoding = "async";
-      entry.img.src = assetUrl(file);
-      entry.img.decode()
-        .then(() => { entry.ok = true; requestDraw(); })
+      const img = new Image();
+      img.decoding = "async";
+      img.src = assetUrl(file);
+      img.decode()
+        .then(() => {
+          const big = Math.max(img.naturalWidth, img.naturalHeight);
+          const k = big > MAX_BITMAP_PX ? MAX_BITMAP_PX / big : 1;
+          const opts = k < 1 ? { resizeWidth: Math.round(img.naturalWidth * k),
+            resizeHeight: Math.round(img.naturalHeight * k), resizeQuality: "high" } : {};
+          return createImageBitmap(img, opts).then((bitmap) => {
+            entry.bitmap = bitmap;
+            entry.k = bitmap.width / img.naturalWidth;
+            entry.ok = true;
+            artArrived();
+          });
+        })
         .catch(() => {
           entry.failed = true;
           if (!sheetFailed) { sheetFailed = true; renderBar(); }
-          requestDraw();
+          artArrived();
         });
     }
-    return entry.ok ? entry.img : null;
+    return entry.ok ? entry : null;
+  }
+
+  // Sheets arrive one by one: redraw the scene once they stop arriving for a moment.
+  function artArrived() {
+    clearTimeout(artTimer);
+    artTimer = setTimeout(invalidateScene, 60);
+  }
+
+  // Source rect of a manifest sprite (or whole image) once its sheet is decoded.
+  function spriteSource(key) {
+    const sp = manifest.sprites[key];
+    if (sp) {
+      const e = sheetImage(sp.sheet);
+      return e && { img: e.bitmap, sx: sp.x * e.k, sy: sp.y * e.k, sw: sp.w * e.k, sh: sp.h * e.k };
+    }
+    const file = manifest.images[key];
+    const e = file && sheetImage(file);
+    return e && { img: e.bitmap, sx: 0, sy: 0, sw: e.bitmap.width, sh: e.bitmap.height };
+  }
+
+  // Sprites are drawn from copies pre-scaled to a power-of-two pixel size: the sheets
+  // are up to 8192 px wide and 15 MB, and thousands of draws straight from them per
+  // render are slow. Small sizes share atlas canvases; bigger ones get their own.
+  const ATLAS_PX = 1024;
+  const ATLAS_MAX_CELL = 128;
+  const MAX_CACHED_PX = 2048;
+  const MAX_CACHED = 8000;
+  const scaled = new Map();  // "key@px" -> {canvas, x, y, w, h}
+  const atlases = new Map(); // px -> {canvases, used}
+
+  function clearScaled() {
+    scaled.clear();
+    atlases.clear();
+  }
+
+  function scaledCopy(key, src, px) {
+    const id = `${key}@${px}`;
+    let entry = scaled.get(id);
+    if (entry) return entry;
+    if (scaled.size >= MAX_CACHED) clearScaled();
+    const big = Math.max(src.sw, src.sh);
+    const w = Math.max(1, Math.round((px * src.sw) / big));
+    const h = Math.max(1, Math.round((px * src.sh) / big));
+    let target;
+    let x = 0;
+    let y = 0;
+    if (px <= ATLAS_MAX_CELL) {
+      let atlas = atlases.get(px);
+      if (!atlas) { atlas = { canvases: [], used: 0 }; atlases.set(px, atlas); }
+      const per = ATLAS_PX / px;
+      const slot = atlas.used++;
+      const index = Math.floor(slot / (per * per));
+      if (index >= atlas.canvases.length) {
+        const c = document.createElement("canvas");
+        c.width = ATLAS_PX;
+        c.height = ATLAS_PX;
+        atlas.canvases.push(c);
+      }
+      target = atlas.canvases[index];
+      x = (slot % per) * px;
+      y = Math.floor((slot % (per * per)) / per) * px;
+    } else {
+      target = document.createElement("canvas");
+      target.width = w;
+      target.height = h;
+    }
+    const g = target.getContext("2d");
+    g.drawImage(src.img, src.sx, src.sy, src.sw, src.sh, x, y, w, h);
+    entry = { canvas: target, x, y, w, h };
+    scaled.set(id, entry);
+    return entry;
   }
 
   // Draws a manifest sprite (or whole image) into the box; false if not available yet.
   function drawSprite(key, x, y, w, h) {
     if (!key || !manifest) return false;
-    const sp = manifest.sprites[key];
-    if (sp) {
-      const img = sheetImage(sp.sheet);
-      if (!img) return false;
-      ctx.drawImage(img, sp.x, sp.y, sp.w, sp.h, x, y, w, h);
-      return true;
+    const src = spriteSource(key);
+    if (!src) return false;
+    const need = Math.max(w, h) * drawScale;
+    const px = 2 ** Math.ceil(Math.log2(Math.max(4, need)));
+    if (px <= MAX_CACHED_PX && px < Math.max(src.sw, src.sh) * 2) {
+      const c = scaledCopy(key, src, px);
+      dc.drawImage(c.canvas, c.x, c.y, c.w, c.h, x, y, w, h);
+    } else {
+      dc.drawImage(src.img, src.sx, src.sy, src.sw, src.sh, x, y, w, h);
     }
-    const file = manifest.images[key];
-    if (!file) return false;
-    const img = sheetImage(file);
-    if (!img) return false;
-    ctx.drawImage(img, x, y, w, h);
     return true;
   }
 
@@ -181,11 +281,14 @@ const PassiveTree = (() => {
       return;
     }
     layoutLoading = true;
+    let again = false;
     if (!L) setMessage(TT.loading);
     fetch("/api/tree/layout")
       .then(async (r) => {
         if (r.status === 503) { scheduleLayoutRetry(); return; }
         const body = await r.json().catch(() => ({}));
+        // The class/ascendancy changed while it loaded: that layout is not this tree's.
+        if (treeKnown(state) && keyOf(state) !== key) { again = true; return; }
         if (!r.ok || body.error) {
           setMessage(body.error || TT.layoutError);
           return;
@@ -193,7 +296,10 @@ const PassiveTree = (() => {
         buildLayout(body, key);
       })
       .catch((e) => { console.error("tree layout", e); setMessage(TT.layoutError); scheduleLayoutRetry(); })
-      .finally(() => { layoutLoading = false; });
+      .finally(() => {
+        layoutLoading = false;
+        if (again) ensureLayout();
+      });
   }
 
   function scheduleLayoutRetry() {
@@ -221,7 +327,7 @@ const PassiveTree = (() => {
       const b = byId.get(c.b);
       // PoB does not draw class start links (its class art covers them).
       if (!a || !b || a.type === "class_start" || b.type === "class_start") continue;
-      const conn = { a, b, arc: c.arc || null };
+      const conn = { a, b, arc: c.arc || null, box: connBox(a, b, c.arc) };
       conns.push(conn);
       connByPair.set(pairKey(a.id, b.id), conn);
       a.adj.push(b.id);
@@ -250,9 +356,17 @@ const PassiveTree = (() => {
   function resetArt() {
     manifest = null;
     manifestState = "none";
+    for (const e of sheets.values()) if (e.bitmap) e.bitmap.close();
     sheets.clear();
+    clearScaled();
     sheetFailed = false;
     loadManifest();
+  }
+
+  // Bounding box of a link (a whole circle for an arc: cheap and safe for culling).
+  function connBox(a, b, arc) {
+    if (arc) return [arc.cx - arc.r, arc.cy - arc.r, arc.cx + arc.r, arc.cy + arc.r];
+    return [Math.min(a.x, b.x), Math.min(a.y, b.y), Math.max(a.x, b.x), Math.max(a.y, b.y)];
   }
 
   function pairKey(a, b) {
@@ -274,7 +388,7 @@ const PassiveTree = (() => {
     return allocSet.has(id) || grantedSet.has(id);
   }
 
-  // Allocated (and item-granted) nodes from the state; rebuilds the line paths.
+  // Allocated (and item-granted) nodes from the state.
   function applyTreeState() {
     if (!L) return;
     const t = (state && state.tree) || {};
@@ -283,9 +397,6 @@ const PassiveTree = (() => {
     allocKey = key;
     allocSet = new Set(t.allocated || []);
     grantedSet = new Set(t.granted || []);
-    dimPath = new Path2D();
-    litPath = new Path2D();
-    for (const c of L.conns) addConn(isAlloc(c.a.id) && isAlloc(c.b.id) ? litPath : dimPath, c);
     buildHighlights();
   }
 
@@ -323,6 +434,7 @@ const PassiveTree = (() => {
 
   function buildHighlights() {
     highlights = [];
+    scene.valid = false;
     if (!L) return;
     const known = (ids) => (ids || []).filter((id) => L.byId.has(id));
     if ($("tree-show-paths").checked) {
@@ -363,6 +475,7 @@ const PassiveTree = (() => {
     const first = !view.w;
     view.w = w;
     view.h = h;
+    scene.valid = false;
     updateMinScale();
     if (L && (first || !fitted)) {
       if (pendingFocus) { const ids = pendingFocus; pendingFocus = null; focusOn(ids); } else fitAllocated();
@@ -448,6 +561,63 @@ const PassiveTree = (() => {
     requestAnimationFrame(() => { drawQueued = false; draw(); });
   }
 
+  function invalidateScene() {
+    scene.valid = false;
+    requestDraw();
+  }
+
+  // After zoom/pan input stops: re-render the scene at the final scale, centred again.
+  function settleSoon() {
+    clearTimeout(settleTimer);
+    settleTimer = setTimeout(() => {
+      zooming = false;
+      const mx = view.w * SCENE_MARGIN, my = view.h * SCENE_MARGIN;
+      const offX = Math.abs((scene.ox + mx / scene.scale) * view.scale + view.tx);
+      const offY = Math.abs((scene.oy + my / scene.scale) * view.scale + view.ty);
+      if (scene.scale !== view.scale || offX > mx / 2 || offY > my / 2) invalidateScene();
+    }, SETTLE_MS);
+  }
+
+  function viewRect() {
+    const s = view.scale;
+    return { x0: -view.tx / s, y0: -view.ty / s, x1: (view.w - view.tx) / s, y1: (view.h - view.ty) / s };
+  }
+
+  function sceneCovers() {
+    const r = viewRect();
+    const s = scene.scale;
+    return r.x0 >= scene.ox && r.y0 >= scene.oy
+      && r.x1 <= scene.ox + scene.cw / s && r.y1 <= scene.oy + scene.ch / s;
+  }
+
+  // Draws the static scene around the view, at the current scale, into the offscreen canvas.
+  function renderScene() {
+    const dpr = window.devicePixelRatio || 1;
+    const s = view.scale;
+    const mx = view.w * SCENE_MARGIN, my = view.h * SCENE_MARGIN;
+    const cw = view.w + 2 * mx, ch = view.h + 2 * my;
+    if (!scene.canvas) {
+      scene.canvas = document.createElement("canvas");
+      scene.ctx = scene.canvas.getContext("2d");
+    }
+    const bw = Math.round(cw * dpr), bh = Math.round(ch * dpr);
+    if (scene.canvas.width !== bw || scene.canvas.height !== bh) {
+      scene.canvas.width = bw;
+      scene.canvas.height = bh;
+    }
+    const g = scene.ctx;
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.clearRect(0, 0, bw, bh);
+    scene.scale = s;
+    scene.ox = (-view.tx - mx) / s;
+    scene.oy = (-view.ty - my) / s;
+    scene.cw = cw;
+    scene.ch = ch;
+    g.setTransform(dpr * s, 0, 0, dpr * s, -scene.ox * s * dpr, -scene.oy * s * dpr);
+    drawScene(g, s, { x0: scene.ox, y0: scene.oy, x1: scene.ox + cw / s, y1: scene.oy + ch / s });
+    scene.valid = true;
+  }
+
   function draw() {
     if (!ctx || !view.w) return;
     const dpr = window.devicePixelRatio || 1;
@@ -455,73 +625,14 @@ const PassiveTree = (() => {
     ctx.fillStyle = "#08090b";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     if (!L) return;
+    // While a wheel zoom runs the old scene is shown scaled; otherwise it must match the view.
+    if (!scene.valid || (!zooming && (scene.scale !== view.scale || !sceneCovers()))) renderScene();
     const s = view.scale;
+    const k = s / scene.scale;
+    ctx.drawImage(scene.canvas, (scene.ox * s + view.tx) * dpr, (scene.oy * s + view.ty) * dpr,
+      scene.canvas.width * k, scene.canvas.height * k);
+    // Hover and selection rings change often: drawn on top every frame.
     ctx.setTransform(dpr * s, 0, 0, dpr * s, dpr * view.tx, dpr * view.ty);
-    const x0 = -view.tx / s, y0 = -view.ty / s;
-    const x1 = (view.w - view.tx) / s, y1 = (view.h - view.ty) / s;
-    const inView = (x, y, r) => x + r >= x0 && x - r <= x1 && y + r >= y0 && y - r <= y1;
-    const plain = plainMode();
-
-    if (!plain) {
-      for (const a of L.art) {
-        if (inView(a.x, a.y, Math.max(a.w, a.h) / 2)) drawSprite(a.key, a.x - a.w / 2, a.y - a.h / 2, a.w, a.h);
-      }
-      for (const g of L.groups) drawGroupBackground(g, inView);
-    }
-
-    ctx.lineCap = "round";
-    ctx.strokeStyle = "#3b3d42";
-    ctx.lineWidth = Math.max(9, 1.2 / s);
-    ctx.stroke(dimPath);
-    ctx.strokeStyle = "#d6ad55";
-    ctx.lineWidth = Math.max(13, 2 / s);
-    ctx.stroke(litPath);
-    for (const h of highlights) {
-      ctx.strokeStyle = h.color;
-      ctx.lineWidth = Math.max(18, 3 / s);
-      ctx.stroke(h.path);
-    }
-
-    const icons = s >= LOD_SCALE;
-    const dotsOff = new Path2D();
-    const dotsOn = new Path2D();
-    const minDot = 1.6 / s;
-    for (const n of L.nodes) {
-      const r = Math.max(n.hit, minDot);
-      if (!inView(n.x, n.y, r)) continue;
-      const alloc = isAlloc(n.id);
-      if (plain || (!icons && DOT_TYPES.has(n.type)) || n.hit * s < 2.5) {
-        const dr = plain ? Math.max(PLAIN_R[n.type] || 30, minDot) : Math.max(n.hit * 0.55, minDot);
-        const p = alloc ? dotsOn : dotsOff;
-        p.moveTo(n.x + dr, n.y);
-        p.arc(n.x, n.y, dr, 0, Math.PI * 2);
-        continue;
-      }
-      if (!drawNode(n, alloc)) {
-        const p = alloc ? dotsOn : dotsOff;
-        const dr = Math.max(n.hit * 0.7, minDot);
-        p.moveTo(n.x + dr, n.y);
-        p.arc(n.x, n.y, dr, 0, Math.PI * 2);
-      }
-    }
-    ctx.fillStyle = "#55585f";
-    ctx.fill(dotsOff);
-    ctx.fillStyle = "#e3b75c";
-    ctx.fill(dotsOn);
-
-    ctx.lineWidth = Math.max(8, 2 / s);
-    for (const h of highlights) {
-      ctx.strokeStyle = h.color;
-      ctx.beginPath();
-      for (const id of h.ids) {
-        const n = L.byId.get(id);
-        const r = Math.max(n.hit * 1.05, 5 / s);
-        if (!inView(n.x, n.y, r)) continue;
-        ctx.moveTo(n.x + r, n.y);
-        ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
-      }
-      ctx.stroke();
-    }
     for (const id of [hoverId, selectedId]) {
       const n = id === null ? null : L.byId.get(id);
       if (!n) continue;
@@ -534,6 +645,76 @@ const PassiveTree = (() => {
     }
   }
 
+  function drawScene(g, s, rect) {
+    dc = g;
+    drawScale = s * (window.devicePixelRatio || 1);
+    const inView = (x, y, r) => x + r >= rect.x0 && x - r <= rect.x1 && y + r >= rect.y0 && y - r <= rect.y1;
+    const plain = plainMode();
+
+    if (!plain) {
+      for (const a of L.art) {
+        if (inView(a.x, a.y, Math.max(a.w, a.h) / 2)) drawSprite(a.key, a.x - a.w / 2, a.y - a.h / 2, a.w, a.h);
+      }
+      for (const gr of L.groups) drawGroupBackground(gr, inView);
+    }
+
+    const dim = new Path2D();
+    const lit = new Path2D();
+    for (const c of L.conns) {
+      const b = c.box;
+      if (b[2] < rect.x0 || b[0] > rect.x1 || b[3] < rect.y0 || b[1] > rect.y1) continue;
+      addConn(isAlloc(c.a.id) && isAlloc(c.b.id) ? lit : dim, c);
+    }
+    g.lineCap = "round";
+    g.strokeStyle = "#3b3d42";
+    g.lineWidth = Math.max(9, 1.2 / s);
+    g.stroke(dim);
+    g.strokeStyle = "#d6ad55";
+    g.lineWidth = Math.max(13, 2 / s);
+    g.stroke(lit);
+    for (const h of highlights) {
+      g.strokeStyle = h.color;
+      g.lineWidth = Math.max(18, 3 / s);
+      g.stroke(h.path);
+    }
+
+    const icons = s >= LOD_SCALE;
+    const dotsOff = new Path2D();
+    const dotsOn = new Path2D();
+    const minDot = 1.6 / s;
+    const dot = (n, alloc, dr) => {
+      const p = alloc ? dotsOn : dotsOff;
+      p.moveTo(n.x + dr, n.y);
+      p.arc(n.x, n.y, dr, 0, Math.PI * 2);
+    };
+    for (const n of L.nodes) {
+      if (!inView(n.x, n.y, Math.max(n.hit, minDot))) continue;
+      const alloc = isAlloc(n.id);
+      if (plain) dot(n, alloc, Math.max(PLAIN_R[n.type] || 30, minDot));
+      else if ((!icons && DOT_TYPES.has(n.type)) || n.hit * s < 2.5) dot(n, alloc, Math.max(n.hit * 0.55, minDot));
+      // Art not loaded yet, or its sheet failed: a circle sized by type.
+      else if (!drawNode(n, alloc)) dot(n, alloc, Math.max(PLAIN_R[n.type] || 30, minDot));
+    }
+    g.fillStyle = "#55585f";
+    g.fill(dotsOff);
+    g.fillStyle = "#e3b75c";
+    g.fill(dotsOn);
+
+    g.lineWidth = Math.max(8, 2 / s);
+    for (const h of highlights) {
+      g.strokeStyle = h.color;
+      g.beginPath();
+      for (const id of h.ids) {
+        const n = L.byId.get(id);
+        const r = Math.max(n.hit * 1.05, 5 / s);
+        if (!inView(n.x, n.y, r)) continue;
+        g.moveTo(n.x + r, n.y);
+        g.arc(n.x, n.y, r, 0, Math.PI * 2);
+      }
+      g.stroke();
+    }
+  }
+
   // Icon, then frame on top (PoB's order). False if no art could be drawn yet.
   function drawNode(n, alloc) {
     const sp = n.sprites;
@@ -542,12 +723,12 @@ const PassiveTree = (() => {
       const key = alloc ? sp.icon_active : sp.icon_inactive;
       // No disabled copy of the icon: PoB tints it half grey when unallocated.
       const tint = !alloc && key && key === sp.icon_active;
-      if (tint) ctx.globalAlpha = 0.5;
+      if (tint) dc.globalAlpha = 0.5;
       drew = drawSprite(key, n.x - n.icon, n.y - n.icon, 2 * n.icon, 2 * n.icon) || drew;
-      if (tint) ctx.globalAlpha = 1;
+      if (tint) dc.globalAlpha = 1;
     }
     if (n.frame > 0) {
-      const lit = alloc || n.id === hoverId || n.id === selectedId;
+      const lit = alloc || n.id === selectedId;
       const onPath = !lit && highlights.some((h) => h.ids.has(n.id));
       const key = lit ? sp.frame_alloc : onPath ? sp.frame_path : sp.frame_unalloc;
       drew = drawSprite(key, n.x - n.frame, n.y - n.frame, 2 * n.frame, 2 * n.frame) || drew;
@@ -555,22 +736,22 @@ const PassiveTree = (() => {
     return drew || n.type === "class_start";
   }
 
-  function drawGroupBackground(g, inView) {
-    const sp = manifest && manifest.sprites[g.background];
+  function drawGroupBackground(gr, inView) {
+    const sp = manifest && manifest.sprites[gr.background];
     if (!sp) return;
     const w = sp.w;
-    const h = g.background_half ? sp.h * 2 : sp.h;
-    if (!inView(g.x, g.y, Math.max(w, h) / 2)) return;
-    if (!g.background_half) {
-      drawSprite(g.background, g.x - w / 2, g.y - h / 2, w, h);
+    const h = gr.background_half ? sp.h * 2 : sp.h;
+    if (!inView(gr.x, gr.y, Math.max(w, h) / 2)) return;
+    if (!gr.background_half) {
+      drawSprite(gr.background, gr.x - w / 2, gr.y - h / 2, w, h);
       return;
     }
-    drawSprite(g.background, g.x - w / 2, g.y - sp.h, w, sp.h);
-    ctx.save();
-    ctx.translate(0, 2 * g.y);
-    ctx.scale(1, -1);
-    drawSprite(g.background, g.x - w / 2, g.y - sp.h, w, sp.h);
-    ctx.restore();
+    drawSprite(gr.background, gr.x - w / 2, gr.y - sp.h, w, sp.h);
+    dc.save();
+    dc.translate(0, 2 * gr.y);
+    dc.scale(1, -1);
+    drawSprite(gr.background, gr.x - w / 2, gr.y - sp.h, w, sp.h);
+    dc.restore();
   }
 
   // ---------- pointer ----------
@@ -598,13 +779,16 @@ const PassiveTree = (() => {
     if (!n) {
       tip.hidden = true;
     } else {
+      const fresh = id !== hoverId || tip.hidden;
       if (id !== hoverId) {
         tip.replaceChildren(el("div", "tip-name", n.name));
         for (const line of n.stats) tip.append(el("div", "tip-stat", line));
       }
       tip.hidden = false;
-      const left = Math.min(sx + 18, view.w - tip.offsetWidth - 6);
-      const top = sy + 18 + tip.offsetHeight > view.h ? sy - tip.offsetHeight - 12 : sy + 18;
+      // Measure only when the content changes: reading the size forces a layout.
+      if (fresh) tipSize = { w: tip.offsetWidth, h: tip.offsetHeight };
+      const left = Math.min(sx + 18, view.w - tipSize.w - 6);
+      const top = sy + 18 + tipSize.h > view.h ? sy - tipSize.h - 12 : sy + 18;
       tip.style.left = `${Math.max(4, left)}px`;
       tip.style.top = `${Math.max(4, top)}px`;
     }
@@ -617,11 +801,13 @@ const PassiveTree = (() => {
   function bindPointer() {
     canvas.addEventListener("wheel", (e) => {
       e.preventDefault();
+      zooming = true; // frames show the cached scene scaled until the wheel stops
       zoomAt(e.offsetX, e.offsetY, Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015)));
+      settleSoon();
     }, { passive: false });
     canvas.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
-      canvas.setPointerCapture(e.pointerId);
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* synthetic pointer */ }
       drag = { x: e.offsetX, y: e.offsetY, tx: view.tx, ty: view.ty, moved: false };
     });
     canvas.addEventListener("pointermove", (e) => {
@@ -647,10 +833,12 @@ const PassiveTree = (() => {
       if (d && !d.moved) {
         const n = hitTest(e.offsetX, e.offsetY);
         if (n) selectNode(n.id); else clearSelection();
+      } else if (d) {
+        settleSoon();
       }
       setHover(hitTest(e.offsetX, e.offsetY), e.offsetX, e.offsetY);
     });
-    canvas.addEventListener("pointercancel", () => { drag = null; });
+    canvas.addEventListener("pointercancel", () => { if (drag && drag.moved) settleSoon(); drag = null; });
     canvas.addEventListener("pointerleave", () => { if (!drag) setHover(null); });
   }
 
@@ -677,8 +865,17 @@ const PassiveTree = (() => {
         if (body.stale) {
           // The character changed while PoB2 was answering: ask again on the new analysis.
           evalWaiting = true;
-          if (state && state.status === "ready" && staleTries++ < 3) {
-            setTimeout(() => { if (seq === evalSeq && evalWaiting) selectNode(id); }, 400);
+          if (state && state.status === "ready") {
+            if (staleTries++ < 3) {
+              setTimeout(() => { if (seq === evalSeq && evalWaiting) selectNode(id); }, 400);
+            } else {
+              // Still stale after the retries: stop waiting and say so.
+              staleTries = 0;
+              evalWaiting = false;
+              evalBusy = false;
+              evalError = TT.evalStale;
+              renderPanel();
+            }
           }
           return;
         }
@@ -880,6 +1077,14 @@ const PassiveTree = (() => {
       loadManifest();
     }
     buildHighlights();
+    if (evalBusy && selectedId !== null && !LIVE_STATUSES.has(s.status)) {
+      // The analysis failed (error, no PoB2…): no answer will come; the next ready re-asks.
+      evalSeq++;
+      evalBusy = false;
+      evalWaiting = false;
+      evalResult = null;
+      evalError = TT.evalNoAnalysis;
+    }
     // Every finished analysis (new tree, preset or main skill) re-asks the selected node.
     if (selectedId !== null && s.status === "ready" && (prevStatus !== "ready" || allocChanged)) {
       staleTries = 0;
