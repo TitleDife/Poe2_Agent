@@ -1,0 +1,462 @@
+"""AnalysisService: drives the engine through a full analysis and publishes AppState."""
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import os
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from ..config import AppConfig
+from ..engine.client import default_main_skill
+from ..models import CharacterSummary, Explanation, Gem, SkillGroup, Stats
+from ..paths import MIN_VERSION, PobInstall, character_file, discover_pob, version_ok
+from ..runtime import prepare_runtime
+from ..watcher import FileWatcher
+from .pairings import analyze_pairings
+from .passives import analyze_passives
+from .supports import Blacklist, analyze_supports
+
+log = logging.getLogger(__name__)
+
+PRESETS = ("boss", "mapping")
+DEFAULT_PRESET = "boss"
+EXPLAIN_GRACE_S = 30.0
+
+MSG_NO_POB = "ไม่พบ Path of Building 2 ที่ {path}"
+MSG_PENDING_UPDATE = "PoB2 มีอัปเดตค้าง — เปิด PoB2 แล้วกดอัปเดต"
+MSG_OLD_POB = f"PoB2 เวอร์ชันเก่าเกินไป (ต้อง {MIN_VERSION} ขึ้นไป)"
+MSG_RUNTIME = "เตรียมไฟล์ PoB2 ไม่สำเร็จ (ครั้งแรกต้องต่ออินเทอร์เน็ต)"
+MSG_ENGINE = "เปิด engine ของ PoB2 ไม่สำเร็จ"
+MSG_NO_CHARACTER = "ไม่พบไฟล์ตัวละคร — เปิด PoB2 แล้ว import ตัวละครก่อน"
+MSG_NO_BUILD = "ไม่พบไฟล์บิลด์ที่เลือก"
+MSG_LOAD = {"character": "โหลดตัวละครไม่สำเร็จ", "build": "โหลดบิลด์ไม่สำเร็จ"}
+MSG_SKILLS = "อ่านรายการสกิลไม่สำเร็จ"
+MSG_STATS = "คำนวณตัวเลขไม่สำเร็จ"
+MSG_SECTION = {
+    "supports": "วิเคราะห์ Support ไม่สำเร็จ",
+    "passives": "วิเคราะห์ Passive ไม่สำเร็จ",
+    "pairings": "วิเคราะห์การจับคู่สกิลไม่สำเร็จ",
+}
+MSG_EXPLAIN_UNAVAILABLE = "ยังไม่มีคำอธิบาย (Claude Code ไม่พร้อม)"
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _expected_pob_root(config: AppConfig) -> Path:
+    if config.pob_install is not None:
+        return config.pob_install
+    return Path(os.environ.get("APPDATA", "")) / "Path of Building Community (PoE2)"
+
+
+def _group(raw: dict[str, Any]) -> SkillGroup:
+    return SkillGroup(**{**raw, "gems": [Gem(**g) for g in raw["gems"]]})
+
+
+def _pending_explanation() -> dict[str, Any]:
+    return Explanation(status="pending").to_dict()
+
+
+def _unavailable_explanation() -> dict[str, Any]:
+    return Explanation(status="unavailable", message=MSG_EXPLAIN_UNAVAILABLE).to_dict()
+
+
+class _Superseded(Exception):
+    """A newer trigger arrived; this analysis' results are dropped."""
+
+
+class _Failed(Exception):
+    """A load/skills/stats step failed; carries the Thai message for the UI."""
+
+
+class AnalysisService:
+    """Publishes AppState dicts (JSON-ready; dataclasses as dicts).
+
+    `source` is "character" or "build:<file name>". All engine work runs on one worker
+    thread; every trigger bumps a generation and results from older generations are dropped.
+    """
+
+    def __init__(self, config: AppConfig, engine_factory: Callable[[Path, AppConfig], Any],
+                 explainer: Any, publish: Callable[[dict[str, Any]], None], *,
+                 prepare: Callable[[PobInstall, AppConfig], Path] = prepare_runtime,
+                 watch_interval_s: float = 1.0) -> None:
+        self.config = config
+        self.engine_factory = engine_factory
+        self.explainer = explainer
+        self.publish = publish
+        self.prepare = prepare
+        self.watch_interval_s = watch_interval_s
+        self.blacklist = Blacklist(config.data_dir / "hang_blacklist.json")
+        self.prefs_path = config.data_dir / "prefs.json"
+
+        self._lock = threading.RLock()
+        self._wake = threading.Condition(self._lock)
+        self._gen = 0
+        self._ran_gen = 0
+        self._busy = False
+        self._stopping = False
+        self._worker: threading.Thread | None = None
+        self._watcher: FileWatcher | None = None
+        self._explain_timer: threading.Timer | None = None
+        self._engine: Any = None
+        self._pob: PobInstall | None = None
+        self._source_kind = "character"
+        self._source_path: Path | None = None
+        self._preset = DEFAULT_PRESET
+        self._state: dict[str, Any] = self._blank_state("starting")
+
+    # -- public API ------------------------------------------------------
+
+    def state(self) -> dict[str, Any]:
+        with self._lock:
+            return copy.deepcopy(self._state)
+
+    def start(self) -> None:
+        self._update(status="starting")
+        pob = discover_pob(self.config)
+        if pob is None:
+            self._update(status="no_pob",
+                         warnings=[MSG_NO_POB.format(path=_expected_pob_root(self.config))])
+            return
+        if not version_ok(pob.version):
+            self._update(status="outdated_pob", warnings=[MSG_OLD_POB])
+            return
+        if pob.pending_update is not None:
+            self._update(status="outdated_pob", warnings=[MSG_PENDING_UPDATE])
+            return
+        self._pob = pob
+        with self._lock:
+            self._source_path = character_file(pob)
+            self._worker = threading.Thread(target=self._run, name="analysis", daemon=True)
+            self._worker.start()
+        self._rewatch()
+        self._trigger()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopping = True
+            self._gen += 1
+            self._wake.notify_all()
+            worker, watcher, timer = self._worker, self._watcher, self._explain_timer
+            self._worker = self._watcher = self._explain_timer = None
+        if watcher:
+            watcher.stop()
+        if timer:
+            timer.cancel()
+        if worker:
+            worker.join(timeout=10)
+        if self._engine is not None:
+            try:
+                self._engine.close()
+            except Exception:
+                log.exception("engine close failed")
+            self._engine = None
+
+    def select_source(self, kind: str, path: Path | None) -> None:
+        if kind == "character":
+            if self._pob is None:
+                return
+            source = character_file(self._pob)
+        elif kind == "build":
+            if path is None:
+                raise ValueError("a build source needs a path")
+            source = Path(path)
+        else:
+            raise ValueError(f"unknown source kind: {kind}")
+        with self._lock:
+            self._source_kind, self._source_path = kind, source
+        self._rewatch()
+        self._trigger()
+
+    def set_main_skill(self, index: int) -> None:
+        with self._lock:
+            character = self._state["character"]
+            group = next((g for g in self._state["skills"] if g["index"] == index), None)
+        if character is None or group is None:
+            log.warning("set_main_skill(%s) ignored: no such skill group", index)
+            return
+        prefs = self._load_prefs()
+        prefs[self._pref_key(CharacterSummary(**character))] = {
+            "index": index, "label": group["label"]}
+        self.prefs_path.parent.mkdir(parents=True, exist_ok=True)
+        self.prefs_path.write_text(json.dumps(prefs, ensure_ascii=False, indent=1),
+                                   encoding="utf-8")
+        self._trigger()
+
+    def set_preset(self, name: str) -> None:
+        if name not in PRESETS:
+            raise ValueError(f"unknown preset: {name}")
+        with self._lock:
+            self._preset = name
+        self._trigger()
+
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        """True once no trigger is pending or running (used by tests)."""
+        with self._wake:
+            return self._wake.wait_for(
+                lambda: not self._busy and self._ran_gen == self._gen, timeout)
+
+    # -- triggers --------------------------------------------------------
+
+    def _trigger(self) -> None:
+        with self._wake:
+            self._gen += 1
+            self._wake.notify_all()
+
+    def _rewatch(self) -> None:
+        if self._pob is None:
+            return
+        with self._lock:
+            paths = [character_file(self._pob)]
+            if self._source_kind == "build" and self._source_path is not None:
+                paths.append(self._source_path)
+            old = self._watcher
+            if self._stopping:
+                return
+            self._watcher = FileWatcher(paths, self._on_file_change, self.watch_interval_s)
+            self._watcher.start()
+        if old:
+            old.stop()
+
+    def _on_file_change(self, path: Path) -> None:
+        with self._lock:
+            current = self._source_path
+        if current is not None and Path(path) == current:
+            log.info("source changed: %s", path)
+            self._trigger()
+
+    # -- worker ----------------------------------------------------------
+
+    def _run(self) -> None:
+        while True:
+            with self._wake:
+                self._wake.wait_for(lambda: self._stopping or self._gen != self._ran_gen)
+                if self._stopping:
+                    return
+                gen = self._ran_gen = self._gen
+                self._busy = True
+            try:
+                if self._engine is None and not self._boot(gen):
+                    continue
+                self._analyze(gen)
+            except _Superseded:
+                pass
+            except Exception:
+                log.exception("analysis failed")
+                self._update(gen, status="error", warnings=["วิเคราะห์ไม่สำเร็จ"])
+            finally:
+                with self._wake:
+                    self._busy = False
+                    self._wake.notify_all()
+
+    def _boot(self, gen: int) -> bool:
+        assert self._pob is not None
+        try:
+            runtime = self.prepare(self._pob, self.config)
+        except Exception:
+            log.exception("prepare_runtime failed")
+            self._update(gen, status="error", warnings=[MSG_RUNTIME])
+            return False
+        engine = self.engine_factory(runtime, self.config)
+        try:
+            engine.start()
+        except Exception:
+            log.exception("engine start failed")
+            try:
+                engine.close()
+            except Exception:
+                pass
+            self._update(gen, status="error", warnings=[MSG_ENGINE])
+            return False
+        self._engine = engine
+        return True
+
+    def _check(self, gen: int) -> None:
+        with self._lock:
+            if gen != self._gen or self._stopping:
+                raise _Superseded()
+
+    def _step(self, gen: int, message: str, fn: Callable[[], Any]) -> Any:
+        try:
+            result = fn()
+        except Exception as exc:
+            log.exception("%s", message)
+            self._check(gen)
+            raise _Failed(message) from exc
+        self._check(gen)
+        return result
+
+    def _analyze(self, gen: int) -> None:
+        with self._lock:
+            kind, path, preset = self._source_kind, self._source_path, self._preset
+        assert path is not None
+        source = "character" if kind == "character" else f"build:{path.name}"
+        fresh = self._blank_state("loading")
+        fresh.update(source=source, preset=preset)
+        self._replace(gen, fresh)
+        engine = self._engine
+        try:
+            if not path.is_file():
+                raise _Failed(MSG_NO_CHARACTER if kind == "character" else MSG_NO_BUILD)
+            cmd = "load_character" if kind == "character" else "load_build_xml"
+            raw = self._step(gen, MSG_LOAD[kind], lambda: engine.request(cmd, path=str(path)))
+            character = CharacterSummary(raw["class_name"], raw.get("ascendancy"), int(raw["level"]))
+            # A load resets the engine config and the client's replay log.
+            self._step(gen, MSG_LOAD[kind], lambda: engine.request("set_preset", preset=preset))
+            groups = self._step(gen, MSG_SKILLS, lambda: [
+                _group(g) for g in engine.request("list_skills")])
+            if not groups:
+                raise _Failed(MSG_SKILLS)
+            main = self._main_skill(character, groups)
+            self._step(gen, MSG_SKILLS, lambda: engine.request("set_main_skill", index=main))
+            stats = self._step(gen, MSG_STATS, lambda: Stats(**engine.request("stats")))
+        except _Failed as exc:
+            self._update(gen, status="error", warnings=[str(exc)])
+            return
+        self._update(gen, status="analyzing", character=character.to_dict(), main_skill=main,
+                     skills=[g.to_dict() for g in groups], stats=stats.to_dict())
+
+        level = character.level
+        sections: dict[str, Callable[[], list[Any]]] = {
+            "supports": lambda: analyze_supports(engine, groups, main, level, self.config,
+                                                 self.blacklist),
+            "passives": lambda: analyze_passives(engine, stats),
+            "pairings": lambda: analyze_pairings(engine, stats, groups, level, self.config),
+        }
+        results: dict[str, list[Any]] = {}
+        for name, run in sections.items():
+            try:
+                options = list(run())
+            except Exception:
+                log.exception("section %s failed", name)
+                self._check(gen)
+                with self._lock:
+                    warnings = self._state["warnings"] + [MSG_SECTION[name]]
+                self._update(gen, warnings=warnings)
+                options = []
+            self._check(gen)
+            results[name] = options
+            with self._lock:
+                best = dict(self._state["best"], **{name: 0 if options else None})
+            self._update(gen, **{name: [o.to_dict() for o in options]}, best=best)
+
+        self._update(gen, status="ready")
+        analysis = self._explain_input(character, preset, groups, main, stats, results)
+        self._explain(gen, analysis)
+
+    # -- main skill prefs ------------------------------------------------
+
+    @staticmethod
+    def _pref_key(character: CharacterSummary) -> str:
+        return f"{character.class_name}|{character.ascendancy}|{character.level // 10}"
+
+    def _load_prefs(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.prefs_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _main_skill(self, character: CharacterSummary, groups: list[SkillGroup]) -> int:
+        pref = self._load_prefs().get(self._pref_key(character))
+        if isinstance(pref, dict):
+            match = next((g for g in groups if g.index == pref.get("index")), None)
+            if match is not None and match.label == pref.get("label"):
+                return match.index
+        return default_main_skill(groups)
+
+    # -- explanation -----------------------------------------------------
+
+    @staticmethod
+    def _explain_input(character: CharacterSummary, preset: str, groups: list[SkillGroup],
+                       main: int, stats: Stats, results: dict[str, list[Any]]) -> dict[str, Any]:
+        """Class/level, game names and engine numbers only: no character, account or file name."""
+        numbers = stats.to_dict()
+        numbers.pop("warnings", None)
+        return {
+            "character": character.to_dict(),
+            "preset": preset,
+            "main_skill": next(g.label for g in groups if g.index == main),
+            "stats": numbers,
+            **{name: [o.to_dict() for o in options] for name, options in results.items()},
+        }
+
+    def _explain(self, gen: int, analysis: dict[str, Any]) -> None:
+        try:
+            available = bool(self.explainer.available())
+        except Exception:
+            log.exception("explainer.available failed")
+            available = False
+        self._check(gen)
+        if not available:
+            self._update(gen, explanation=_unavailable_explanation())
+            return
+
+        def on_done(exp: Explanation) -> None:
+            self._update(gen, explanation=exp.to_dict())
+
+        def on_timeout() -> None:
+            with self._lock:
+                pending = gen == self._gen and self._state["explanation"]["status"] == "pending"
+            if pending:
+                log.warning("no explanation within the time limit")
+                self._update(gen, explanation=_unavailable_explanation())
+
+        timer = threading.Timer(max(0.0, self.config.claude_timeout_s + EXPLAIN_GRACE_S), on_timeout)
+        timer.daemon = True
+        with self._lock:
+            old, self._explain_timer = self._explain_timer, timer
+        if old:
+            old.cancel()
+        try:
+            self.explainer.explain_async(analysis, on_done)
+        except Exception:
+            log.exception("explain_async failed")
+            timer.cancel()
+            self._update(gen, explanation=_unavailable_explanation())
+            return
+        timer.start()
+
+    # -- state -----------------------------------------------------------
+
+    def _blank_state(self, status: str) -> dict[str, Any]:
+        return {
+            "status": status, "warnings": [], "source": self._source_label(),
+            "updated_at": _now(), "preset": self._preset,
+            "character": None, "main_skill": None, "skills": [], "stats": None,
+            "supports": [], "pairings": [], "passives": [],
+            "best": {"supports": None, "pairings": None, "passives": None},
+            "explanation": _pending_explanation(),
+        }
+
+    def _source_label(self) -> str:
+        kind, path = self._source_kind, self._source_path
+        return "character" if kind == "character" or path is None else f"build:{path.name}"
+
+    def _replace(self, gen: int, state: dict[str, Any]) -> None:
+        with self._lock:
+            if gen != self._gen:
+                raise _Superseded()
+            self._state = state
+            self._emit()
+
+    def _update(self, gen: int | None = None, **changes: Any) -> None:
+        """Apply changes and publish; changes from an older generation are dropped."""
+        with self._lock:
+            if gen is not None and gen != self._gen:
+                return
+            self._state.update(changes)
+            self._emit()
+
+    def _emit(self) -> None:
+        self._state["updated_at"] = _now()
+        snapshot = copy.deepcopy(self._state)
+        try:
+            self.publish(snapshot)
+        except Exception:
+            log.exception("publish failed")

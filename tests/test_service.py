@@ -1,0 +1,418 @@
+import json
+import threading
+import time
+
+import pytest
+
+from conftest import write_manifest
+from poe2_advisor.analysis import service as service_mod
+from poe2_advisor.analysis.service import AnalysisService
+from poe2_advisor.config import AppConfig
+from poe2_advisor.engine.client import EngineTimeout
+from poe2_advisor.models import Explanation, PairingOption, PassiveOption, SupportOption
+from poe2_advisor.watcher import FileWatcher
+
+UNAVAILABLE = "ยังไม่มีคำอธิบาย (Claude Code ไม่พร้อม)"
+
+
+def _gem(name, support=False):
+    return {"name": name, "gem_id": "id_" + name, "is_support": support, "enabled": True,
+            "tier": 1, "family": None}
+
+
+def _groups(dps_a=100.0, dps_b=50.0):
+    return [
+        {"index": 1, "label": "Dagger Stab", "gems": [_gem("Dagger Stab")], "dps": 999.0,
+         "support_slots": None},
+        {"index": 2, "label": "Blade of Night", "gems": [_gem("Blade of Night"), _gem("Brutality", True)],
+         "dps": dps_a, "support_slots": None},
+        {"index": 3, "label": "Ice Strike", "gems": [_gem("Ice Strike")], "dps": dps_b,
+         "support_slots": None},
+    ]
+
+
+def _stats(dps):
+    return {"total_dps": dps, "combined_dps": dps, "total_ehp": 1000.0, "life": 500.0,
+            "energy_shield": 0.0, "evasion": 300.0, "warnings": []}
+
+
+class FakeEngine:
+    """Answers the commands the service sends itself; analyzers are patched out."""
+
+    def __init__(self, runtime_dir, config):
+        self.runtime_dir = runtime_dir
+        self.sent = []
+        self.files = {}  # path -> {"dps": float, "level": int, "gate": Event|None}
+        self.current = None
+        self.started = False
+
+    def start(self):
+        self.started = True
+        return "0.27.0"
+
+    def close(self):
+        pass
+
+    def request(self, cmd, timeout=None, **args):
+        self.sent.append((cmd, args))
+        if cmd in ("load_character", "load_build_xml"):
+            info = self.files.get(args["path"], {"dps": 10.0, "level": 42})
+            gate = info.get("gate")
+            if gate is not None:
+                gate.wait(5)
+            self.current = info
+            return {"class_name": "Shadow", "ascendancy": None, "level": info.get("level", 42)}
+        if cmd == "list_skills":
+            return _groups(self.current["dps"], self.current["dps"] / 2)
+        if cmd == "stats":
+            return _stats(self.current["dps"])
+        if cmd in ("set_preset", "set_main_skill"):
+            return {}
+        raise AssertionError(f"unexpected command {cmd}")
+
+
+class FakeExplainer:
+    def __init__(self, available=True, answer=True):
+        self._available = available
+        self.answer = answer
+        self.calls = []
+
+    def available(self):
+        return self._available
+
+    def explain_async(self, analysis_dict, on_done):
+        self.calls.append(analysis_dict)
+        if self.answer:
+            threading.Thread(target=on_done, args=(Explanation(status="ok", sections={
+                "supports": [], "pairings": [], "passives": []}),), daemon=True).start()
+
+
+def _all_keys(obj):
+    if isinstance(obj, dict):
+        return set(obj) | {k for v in obj.values() for k in _all_keys(v)}
+    if isinstance(obj, list):
+        return {k for v in obj for k in _all_keys(v)}
+    return set()
+
+
+def _support(name):
+    return SupportOption("add", name, "id_" + name, 1, None, 100, 120, 20.0, None, None, False, False)
+
+
+def _passive(name):
+    return PassiveOption(name, [name], 1, 5.0, 0.0, 0, 0, 0, "damage")
+
+
+def _pairing(label):
+    return PairingOption(label, 10.0, ["Ice Strike"], True)
+
+
+@pytest.fixture
+def patched(monkeypatch):
+    calls = []
+    monkeypatch.setattr(service_mod, "analyze_supports",
+                        lambda engine, groups, main, level, config, bl: calls.append("supports")
+                        or [_support("Brutality"), _support("Martial Tempo")])
+    monkeypatch.setattr(service_mod, "analyze_passives",
+                        lambda engine, base: calls.append("passives") or [_passive("Heartstopping")])
+    monkeypatch.setattr(service_mod, "analyze_pairings",
+                        lambda engine, base, owned, level, config: calls.append("pairings")
+                        or [_pairing("ศัตรูติด Freeze")])
+    return calls
+
+
+class Harness:
+    def __init__(self, tmp_path, explainer=None, version="0.27.0", **cfg):
+        self.root = tmp_path / "pob"
+        write_manifest(self.root, version)
+        (self.root / "poe_api_response.json").write_text("{}", encoding="utf-8")
+        self.config = AppConfig(data_dir=tmp_path / "data", pob_install=self.root,
+                                pob_builds=tmp_path / "builds", **cfg)
+        self.published = []
+        self.engines = []
+        self.explainer = explainer or FakeExplainer()
+
+        def factory(runtime_dir, config):
+            eng = FakeEngine(runtime_dir, config)
+            eng.files.update(self.files)
+            self.engines.append(eng)
+            return eng
+
+        self.files = {str(self.root / "poe_api_response.json"): {"dps": 100.0, "level": 42}}
+        self.service = AnalysisService(self.config, factory, self.explainer, self.published.append,
+                                       prepare=lambda pob, config: tmp_path / "runtime",
+                                       watch_interval_s=0.05)
+
+    @property
+    def engine(self):
+        return self.engines[0]
+
+    def last(self):
+        return self.published[-1]
+
+    def wait(self, pred, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.published and pred(self.published[-1]):
+                return self.published[-1]
+            time.sleep(0.01)
+        raise AssertionError(f"condition not reached; last state: {self.published[-1:]}")
+
+
+@pytest.fixture
+def harness(tmp_path, patched):
+    made = []
+
+    def make(**kw):
+        h = Harness(tmp_path, **kw)
+        made.append(h)
+        return h
+
+    yield make
+    for h in made:
+        h.service.stop()
+
+
+def test_state_reports_missing_pob(tmp_path):
+    missing = tmp_path / "nowhere"
+    published = []
+    svc = AnalysisService(AppConfig(data_dir=tmp_path / "d", pob_install=missing),
+                          lambda *a: pytest.fail("engine must not start"), FakeExplainer(),
+                          published.append)
+    svc.start()
+    svc.stop()
+    assert published[-1]["status"] == "no_pob"
+    assert published[-1]["warnings"] == [f"ไม่พบ Path of Building 2 ที่ {missing}"]
+
+
+def test_state_reports_outdated_pob(tmp_path):
+    root = tmp_path / "pob"
+    write_manifest(root, "0.26.3")
+    published = []
+    svc = AnalysisService(AppConfig(data_dir=tmp_path / "d", pob_install=root),
+                          lambda *a: pytest.fail("engine must not start"), FakeExplainer(),
+                          published.append)
+    svc.start()
+    svc.stop()
+    assert published[-1]["status"] == "outdated_pob"
+    assert published[-1]["warnings"] == ["PoB2 เวอร์ชันเก่าเกินไป (ต้อง 0.27.0 ขึ้นไป)"]
+
+
+def test_numbers_published_before_explanation(harness, patched):
+    h = harness()
+    h.service.start()
+    final = h.wait(lambda s: s["explanation"]["status"] == "ok")
+    states = h.published
+    first_numbers = next(i for i, s in enumerate(states) if s["stats"] is not None)
+    first_supports = next(i for i, s in enumerate(states) if s["supports"])
+    first_passives = next(i for i, s in enumerate(states) if s["passives"])
+    first_pairings = next(i for i, s in enumerate(states) if s["pairings"])
+    first_ok = next(i for i, s in enumerate(states) if s["explanation"]["status"] == "ok")
+    assert first_numbers < first_supports < first_passives < first_pairings < first_ok
+    assert states[first_numbers]["supports"] == []
+    assert states[first_numbers]["explanation"]["status"] == "pending"
+    assert patched == ["supports", "passives", "pairings"]
+    assert final["status"] == "ready"
+    assert final["stats"]["combined_dps"] == 100.0
+    assert final["main_skill"] == 2  # default: highest real skill, not Dagger Stab
+    assert final["character"] == {"class_name": "Shadow", "ascendancy": None, "level": 42}
+    assert final["source"] == "character"
+
+    cmds = [c for c, _ in h.engine.sent]
+    assert cmds[:5] == ["load_character", "set_preset", "list_skills", "set_main_skill", "stats"]
+    assert h.engine.sent[1] == ("set_preset", {"preset": "boss"})
+    assert h.engine.sent[3] == ("set_main_skill", {"index": 2})
+
+    analysis = h.explainer.calls[0]
+    assert "poe_api_response" not in json.dumps(analysis, ensure_ascii=False)
+    assert "name" not in _all_keys(analysis) and "source" not in analysis
+    assert analysis["character"] == {"class_name": "Shadow", "ascendancy": None, "level": 42}
+    assert analysis["main_skill"] == "Blade of Night"
+
+
+def test_newer_file_supersedes_running_analysis(harness, tmp_path):
+    a, b = tmp_path / "a.xml", tmp_path / "b.xml"
+    a.write_text("<a/>", encoding="utf-8")
+    b.write_text("<b/>", encoding="utf-8")
+    gate = threading.Event()
+    h = harness()
+    h.files[str(a)] = {"dps": 111.0, "level": 30, "gate": gate}
+    h.files[str(b)] = {"dps": 222.0, "level": 31}
+    h.service.start()
+    h.wait(lambda s: s["status"] == "ready")
+    h.service.select_source("build", a)
+    deadline = time.monotonic() + 5
+    while ("load_build_xml", {"path": str(a)}) not in h.engine.sent:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    h.service.select_source("build", b)  # while a's load is still running
+    gate.set()
+    final = h.wait(lambda s: s["status"] == "ready" and s["stats"]
+                   and s["stats"]["combined_dps"] == 222.0
+                   and s["explanation"]["status"] == "ok")
+    assert h.service.wait_idle(5)
+    assert final["source"] == "build:b.xml"
+    assert final["character"]["level"] == 31
+    assert all(not s["stats"] or s["stats"]["combined_dps"] != 111.0 for s in h.published)
+    assert h.last()["stats"]["combined_dps"] == 222.0
+
+
+def test_watcher_waits_for_stable_file(tmp_path):
+    f = tmp_path / "c.json"
+    fired = []
+    w = FileWatcher([f], fired.append, interval_s=10)
+    w.poll()
+    assert fired == []  # missing file: nothing to report
+    f.write_text("{", encoding="utf-8")
+    w.poll()
+    assert fired == []  # first sighting of a new value
+    with f.open("a", encoding="utf-8") as fh:
+        fh.write('"a": 1')  # still being written
+    w.poll()
+    assert fired == []
+    w.poll()
+    assert fired == [f]  # unchanged for two polls
+    w.poll()
+    w.poll()
+    assert fired == [f]  # fires once per change
+
+
+def test_watcher_ignores_baseline(tmp_path):
+    f = tmp_path / "c.json"
+    f.write_text("{}", encoding="utf-8")
+    fired = []
+    w = FileWatcher([f], fired.append)
+    w.poll()
+    w.poll()
+    assert fired == []
+
+
+def test_character_file_change_triggers_analysis(harness):
+    h = harness()
+    h.service.start()
+    h.wait(lambda s: s["status"] == "ready" and s["explanation"]["status"] == "ok")
+    char = h.root / "poe_api_response.json"
+    h.engine.files[str(char)] = {"dps": 300.0, "level": 43}
+    char.write_text('{"changed": true}', encoding="utf-8")
+    final = h.wait(lambda s: s["status"] == "ready" and s["stats"]["combined_dps"] == 300.0)
+    assert final["character"]["level"] == 43
+
+
+def test_best_is_first_option(harness, monkeypatch):
+    h = harness()
+    h.service.start()
+    final = h.wait(lambda s: s["status"] == "ready")
+    assert final["best"] == {"supports": 0, "pairings": 0, "passives": 0}
+    assert final["supports"][0]["gem_name"] == "Brutality"
+
+    monkeypatch.setattr(service_mod, "analyze_supports", lambda *a: [])
+    monkeypatch.setattr(service_mod, "analyze_passives", lambda *a: [])
+    monkeypatch.setattr(service_mod, "analyze_pairings", lambda *a: [])
+    h.service.set_preset("mapping")
+    final = h.wait(lambda s: s["status"] == "ready" and s["preset"] == "mapping")
+    assert final["best"] == {"supports": None, "pairings": None, "passives": None}
+
+
+def test_failed_section_is_a_warning(harness, monkeypatch):
+    def boom(*a):
+        raise EngineTimeout("hung")
+
+    monkeypatch.setattr(service_mod, "analyze_supports", boom)
+    h = harness()
+    h.service.start()
+    final = h.wait(lambda s: s["status"] == "ready")
+    assert final["warnings"] == ["วิเคราะห์ Support ไม่สำเร็จ"]
+    assert final["supports"] == [] and final["best"]["supports"] is None
+    assert final["passives"] and final["pairings"]
+
+
+def test_load_failure_sets_error(harness):
+    h = harness()
+    (h.root / "poe_api_response.json").unlink()
+    h.service.start()
+    final = h.wait(lambda s: s["status"] == "error")
+    assert final["warnings"] and final["stats"] is None
+
+
+def test_main_skill_is_remembered_per_level_band(harness, tmp_path):
+    h = harness()
+    h.service.start()
+    h.wait(lambda s: s["status"] == "ready" and s["main_skill"] == 2)
+    h.service.set_main_skill(3)
+    final = h.wait(lambda s: s["status"] == "ready" and s["main_skill"] == 3)
+    assert ("set_main_skill", {"index": 3}) in h.engine.sent
+    prefs = json.loads((h.config.data_dir / "prefs.json").read_text(encoding="utf-8"))
+    assert prefs == {"Shadow|None|4": {"index": 3, "label": "Ice Strike"}}
+    assert final["main_skill"] == 3
+
+    # A changed label at that index is not reused.
+    prefs["Shadow|None|4"]["label"] = "Something Else"
+    (h.config.data_dir / "prefs.json").write_text(json.dumps(prefs), encoding="utf-8")
+    h.service.set_preset("boss")
+    final = h.wait(lambda s: s["status"] == "ready" and s["main_skill"] == 2)
+
+
+def test_preset_sent_after_every_load(harness):
+    h = harness()
+    h.service.start()
+    h.wait(lambda s: s["status"] == "ready")
+    h.service.set_preset("mapping")
+    h.wait(lambda s: s["status"] == "ready" and s["preset"] == "mapping")
+    loads = [i for i, (c, _) in enumerate(h.engine.sent) if c.startswith("load_")]
+    assert len(loads) == 2
+    assert h.engine.sent[loads[1] + 1] == ("set_preset", {"preset": "mapping"})
+    with pytest.raises(ValueError):
+        h.service.set_preset("nope")
+
+
+def test_explainer_unavailable_is_published(harness):
+    h = harness(explainer=FakeExplainer(available=False))
+    h.service.start()
+    final = h.wait(lambda s: s["explanation"]["status"] == "unavailable")
+    assert final["explanation"]["message"] == UNAVAILABLE
+    assert h.explainer.calls == []
+
+
+def test_silent_explainer_times_out(harness):
+    h = harness(explainer=FakeExplainer(answer=False), claude_timeout_s=-29.8)
+    h.service.start()
+    final = h.wait(lambda s: s["explanation"]["status"] == "unavailable")
+    assert final["explanation"]["message"] == UNAVAILABLE
+    assert len(h.explainer.calls) == 1
+
+
+@pytest.mark.engine
+def test_real_service_end_to_end(fixture_character, tmp_path):
+    import shutil
+
+    from poe2_advisor.engine.client import EngineClient
+    from poe2_advisor.paths import discover_pob, version_ok
+    from poe2_advisor.runtime import prepare_runtime
+
+    real = AppConfig()
+    pob = discover_pob(real)
+    if pob is None or not version_ok(pob.version):
+        pytest.skip("PoB2 >= 0.27.0 not installed")
+    runtime = prepare_runtime(pob, real)
+    root = tmp_path / "pob"  # stand-in install: real version, fixture as the character file
+    write_manifest(root, pob.version)
+    shutil.copyfile(fixture_character, root / "poe_api_response.json")
+    published = []
+    svc = AnalysisService(AppConfig(data_dir=tmp_path / "data", pob_install=root),
+                          EngineClient, FakeExplainer(), published.append,
+                          prepare=lambda p, c: runtime)
+    try:
+        svc.start()
+        deadline = time.monotonic() + 900
+        while time.monotonic() < deadline:
+            if published and (published[-1]["status"] == "error"
+                              or published[-1]["explanation"]["status"] == "ok"):
+                break
+            time.sleep(0.5)
+        final = published[-1]
+        assert final["status"] == "ready", final["warnings"]
+        assert final["stats"]["combined_dps"] > 0
+        assert final["character"]["class_name"] == "Shadow"
+        assert final["main_skill"] is not None
+    finally:
+        svc.stop()
