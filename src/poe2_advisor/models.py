@@ -46,3 +46,19 @@ class CharacterSummary(_Model):
     class_name: str
     ascendancy: str | None
     level: int
+
+
+@dataclass
+class SupportOption(_Model):
+    kind: str  # "remove" | "add" | "swap"
+    gem_name: str
+    gem_id: str
+    tier: int | None
+    replaces: str | None
+    dps_before: float
+    dps_after: float
+    pct: float | None  # None when dps_before == 0
+    move_from: str | None
+    move_from_loss_pct: float | None
+    conflict: bool
+    lineage: bool
