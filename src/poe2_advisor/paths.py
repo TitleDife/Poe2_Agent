@@ -1,7 +1,9 @@
 """Discover the Path of Building 2 install and builds folder (read only)."""
 from __future__ import annotations
 
+import ctypes
 import os
+import sys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,10 +58,30 @@ def discover_pob(config: AppConfig) -> PobInstall | None:
     return PobInstall(root=root, version=version, pending_update=pending)
 
 
+CSIDL_PERSONAL = 5  # the user's Documents folder (follows OneDrive redirection)
+_MAX_PATH = 260
+
+
+def _known_documents() -> Path | None:
+    """Documents from the Windows shell, or None off Windows / on failure."""
+    if sys.platform != "win32":
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(_MAX_PATH)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, CSIDL_PERSONAL, None, 0, buf) != 0:
+            return None
+    except (AttributeError, OSError):
+        return None
+    return Path(buf.value) if buf.value else None
+
+
+def documents_dir() -> Path:
+    return _known_documents() or (
+        Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Documents")
+
+
 def discover_builds(config: AppConfig) -> Path | None:
-    builds = config.pob_builds or (
-        Path(os.environ.get("USERPROFILE", str(Path.home())))
-        / "Documents" / "Path of Building (PoE2)" / "Builds")
+    builds = config.pob_builds or documents_dir() / "Path of Building (PoE2)" / "Builds"
     return builds if builds.is_dir() else None
 
 

@@ -52,3 +52,35 @@ def test_config_load_overrides(tmp_path):
     assert c.port == 9000
     assert c.support_tier_by_level == {1: 2}
     assert c.engine_timeout_s == 5.0
+
+
+def test_discover_builds_uses_known_documents_folder(tmp_path, monkeypatch):
+    from poe2_advisor import paths
+
+    docs = tmp_path / "OneDrive" / "Documents"
+    builds = docs / "Path of Building (PoE2)" / "Builds"
+    builds.mkdir(parents=True)
+    monkeypatch.setattr(paths, "_known_documents", lambda: docs)
+    assert discover_builds(cfg(tmp_path)) == builds
+
+
+def test_discover_builds_falls_back_to_userprofile(tmp_path, monkeypatch):
+    from poe2_advisor import paths
+
+    builds = tmp_path / "Documents" / "Path of Building (PoE2)" / "Builds"
+    builds.mkdir(parents=True)
+    monkeypatch.setattr(paths, "_known_documents", lambda: None)
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    assert discover_builds(cfg(tmp_path)) == builds
+
+
+def test_known_documents_is_a_real_folder():
+    import sys
+
+    from poe2_advisor import paths
+
+    found = paths._known_documents()
+    if sys.platform == "win32":
+        assert found is not None and found.is_dir()
+    else:
+        assert found is None
