@@ -1,4 +1,9 @@
-"""Convert PoB2's zstd-compressed DDS texture arrays into PNG sprite sheets."""
+"""Convert PoB2's zstd-compressed DDS texture arrays into PNG sprite sheets.
+
+Notes: Legion texture files are skipped (never drawn); uncompressed RGBA8
+(dxgi 28/29, the oils file) is decoded at 4 bytes per pixel. Sprites that are
+512 px or more on a side are written as individual PNGs.
+"""
 from __future__ import annotations
 
 import io
@@ -16,6 +21,7 @@ log = logging.getLogger(__name__)
 
 READY = ".ready"
 _MAX_SHEET_WIDTH = 8192
+_SINGLE_FILE_PX = 512  # sprites at least this big on a side get their own PNG
 _BC1 = (71, 72)
 _RGBA8 = (28, 29)
 
@@ -78,20 +84,39 @@ def _build(tree_dir: Path, dest: Path) -> None:
         with open(tree_dir / file, "rb") as fh:
             raw = dctx.stream_reader(fh).read()
         w, h, layers = _decode_layers(raw)
-        cols = max(1, min(len(layers), _MAX_SHEET_WIDTH // w))
-        rows = (len(layers) + cols - 1) // cols
-        sheet = Image.new("RGBA", (cols * w, rows * h), (0, 0, 0, 0))
-        for i, im in enumerate(layers):
-            sheet.paste(im, ((i % cols) * w, (i // cols) * h))
-        sheet_name = file.split(".", 1)[0] + ".png"
-        sheet.save(dest / sheet_name, compress_level=1)
-        for key, idx in coords.items():
-            # Most values are a 1-based layer; some are [x, y, x2, y2, layer].
-            i = int(idx[-1] if isinstance(idx, list) else idx) - 1
-            if not 0 <= i < len(layers):
-                raise ValueError(f"{file}: layer {idx} out of range")
-            sprites[f"{base}|{key}"] = {"sheet": sheet_name, "x": (i % cols) * w,
-                                        "y": (i // cols) * h, "w": w, "h": h}
+        stem = file.split(".", 1)[0]
+        # value = 1-based layer (whole layer) or [x, y, w, h, layer] (sub-rect)
+        entries = []  # (key, layer index, x, y, w, h)
+        for key, val in coords.items():
+            if isinstance(val, list):
+                x, y, cw, ch, layer = (int(v) for v in val)
+            else:
+                x, y, cw, ch, layer = 0, 0, w, h, int(val)
+            if not 1 <= layer <= len(layers):
+                raise ValueError(f"{file}: layer {layer} out of range")
+            entries.append((key, layer - 1, x, y, cw, ch))
+        small = sorted({e[1] for e in entries if max(e[4], e[5]) < _SINGLE_FILE_PX})
+        cols = max(1, min(len(small), _MAX_SHEET_WIDTH // w))
+        slot = {layer: n for n, layer in enumerate(small)}
+        if small:
+            rows = (len(small) + cols - 1) // cols
+            sheet = Image.new("RGBA", (cols * w, rows * h), (0, 0, 0, 0))
+            for layer, n in slot.items():
+                sheet.paste(layers[layer], ((n % cols) * w, (n // cols) * h))
+            sheet.save(dest / f"{stem}.png", compress_level=1)
+        singles: dict[tuple, str] = {}
+        for key, layer, x, y, cw, ch in entries:
+            if layer in slot and max(cw, ch) < _SINGLE_FILE_PX:
+                n = slot[layer]
+                sprites[f"{base}|{key}"] = {"sheet": f"{stem}.png", "x": (n % cols) * w + x,
+                                            "y": (n // cols) * h + y, "w": cw, "h": ch}
+                continue
+            name = singles.get((layer, x, y, cw, ch))
+            if name is None:
+                name = f"{stem}-{layer + 1}-{x}-{y}-{cw}-{ch}.png"
+                layers[layer].crop((x, y, x + cw, y + ch)).save(dest / name, compress_level=1)
+                singles[(layer, x, y, cw, ch)] = name
+            sprites[f"{base}|{key}"] = {"sheet": name, "x": 0, "y": 0, "w": cw, "h": ch}
     images = {}
     for png in sorted(tree_dir.glob("*.png")):
         shutil.copyfile(png, dest / png.name)

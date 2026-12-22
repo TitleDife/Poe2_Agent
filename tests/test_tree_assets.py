@@ -107,3 +107,39 @@ def test_real_tree_assets(tmp_path):
                             if k.startswith("skills|")) in man["sprites"]
     assert any(k.startswith("skills-disabled|") for k in man["sprites"])
     assert man["images"]
+
+
+def _runtime_with(root: Path, name: str, dds: bytes, coords: dict) -> Path:
+    tree = root / "TreeData" / "1_0"
+    tree.mkdir(parents=True)
+    (tree / name).write_bytes(zstandard.ZstdCompressor().compress(dds))
+    (tree / "tree.json").write_text(json.dumps({"ddsCoords": {name: coords}}), encoding="utf-8")
+    return root
+
+
+def test_list_coords_are_cropped(tmp_path):
+    # 8x8 layer: top-left 4x4 block red, the other three blue.
+    layer = _bc1(0xF800) + _bc1(0x001F) * 3
+    rt = _runtime_with(tmp_path / "rt", "skills_8_8_BC1.dds.zst", _dds(8, 8, [layer]),
+                       {"Crop": [4, 0, 4, 4, 1], "Full": 1})
+    out = prepare_tree_assets(rt, "v", tmp_path / "data")
+    man = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    c = man["sprites"]["skills|Crop"]
+    assert (c["w"], c["h"]) == (4, 4)
+    sheet = Image.open(out / c["sheet"]).convert("RGBA")
+    px = sheet.getpixel((c["x"], c["y"]))
+    assert px[2] > 200 and px[0] < 50  # blue block, not the red one
+    assert man["sprites"]["skills|Full"]["w"] == 8
+
+
+def test_large_sprites_are_single_files(tmp_path):
+    layer = _bc1(0xF800) * (128 * 128)  # 512x512
+    rt = _runtime_with(tmp_path / "rt", "big_512_512_BC1.dds.zst",
+                       _dds(512, 512, [layer, layer]), {"One": 1, "Two": [0, 0, 512, 512, 2]})
+    out = prepare_tree_assets(rt, "v", tmp_path / "data")
+    man = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    one, two = man["sprites"]["big|One"], man["sprites"]["big|Two"]
+    assert one["sheet"] != two["sheet"]
+    for s in (one, two):
+        assert (s["x"], s["y"], s["w"], s["h"]) == (0, 0, 512, 512)
+        assert Image.open(out / s["sheet"]).size == (512, 512)
