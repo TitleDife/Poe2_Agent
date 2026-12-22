@@ -19,6 +19,8 @@ REPLAYED_SETTINGS = ("set_main_skill", "set_preset")
 # list_skills recalculates once per skill group: its default timeout scales with the count.
 LIST_SKILLS_PER_GROUP_S = 1.0
 LIST_SKILLS_UNKNOWN_S = 30.0
+# tree_layout serialises the whole tree (~2 s, ~3.7 MB on PoB2 0.27): too close to the 5 s default.
+TREE_LAYOUT_S = 30.0
 _EOF = object()
 _DEFAULT_ATTACK_PREFIXES = ("Dagger Stab", "Default Attack")
 
@@ -128,6 +130,8 @@ class EngineClient:
             if self._group_count is None:
                 return LIST_SKILLS_UNKNOWN_S
             return self.config.engine_timeout_s + LIST_SKILLS_PER_GROUP_S * self._group_count
+        if cmd == "tree_layout":
+            return TREE_LAYOUT_S
         return self.config.engine_timeout_s
 
     def _call(self, cmd: str, args: dict[str, Any], timeout: float | None) -> Any:

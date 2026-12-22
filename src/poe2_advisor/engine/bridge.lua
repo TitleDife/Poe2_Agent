@@ -420,6 +420,260 @@ function commands.passive_eval(args)
 	return stats(calcFunc({ addNodes = add }))
 end
 
+-- Passive tree view. Coordinates are PoB's tree space (scaleImage is 1 for
+-- PoE2): x right, y down, the same as a canvas. Node art mirrors
+-- PassiveTreeView:Draw, and every sprite is a tree-asset manifest key
+-- "<base>|<ddsCoords name>" (base = dds file name up to the first "_<digit>",
+-- the rule tree_assets.py uses), or null when PoB has no art for it.
+
+-- ddsCoords name -> { base = true } for every texture file that holds it.
+local function assetBases(tree)
+	if tree.advisorAssetBases then return tree.advisorAssetBases end
+	local index = {}
+	for file, coords in pairs(tree.ddsCoords or {}) do
+		local base = file:match("^(.-)_%d") or file
+		if base ~= "legion" then -- not converted: the tree never draws it
+			for name in pairs(coords) do
+				index[name] = index[name] or {}
+				index[name][base] = true
+			end
+		end
+	end
+	tree.advisorAssetBases = index
+	return index
+end
+
+-- Manifest key for an asset name: the preferred base if it holds the name,
+-- else the first other base that is not a "-disabled" copy.
+local function spriteKey(tree, name, prefer)
+	local bases = name and assetBases(tree)[name]
+	if not bases then return json.null end
+	if prefer and bases[prefer] then return prefer .. "|" .. name end
+	local list = {}
+	for base in pairs(bases) do
+		if not base:match("%-disabled$") then list[#list + 1] = base end
+	end
+	table.sort(list)
+	return list[1] and (list[1] .. "|" .. name) or json.null
+end
+
+local function shownAscendancies(spec)
+	local shown = {}
+	if spec.curAscendClassBaseName then shown[spec.curAscendClassBaseName] = true end
+	local second = spec.curSecondaryAscendClass
+	if second and second.id then shown[second.id] = true end
+	return shown
+end
+
+-- Nodes the tree view shows: grouped, positioned, not decoration-only, and
+-- not part of an ascendancy the character does not have.
+local function isShown(node, shown)
+	if not node.group or not node.x or node.type == "OnlyImage" then return false end
+	return not node.ascendancyName or shown[node.ascendancyName] == true
+end
+
+local function treeType(node)
+	if node.type == "ClassStart" then return "class_start" end
+	if node.type == "AscendClassStart" then return "ascendancy_start" end
+	if node.ascendancyName then return "ascendancy" end
+	if node.type == "Socket" or node.containJewelSocket then return "jewel" end
+	if node.type == "Keystone" then return "keystone" end
+	if node.type == "Notable" then return "notable" end
+	if node.isAttribute then return "attribute" end
+	return "normal"
+end
+
+-- Art per node as PassiveTreeView:Draw picks it. icon = PoB's base image
+-- (inactive: the skills-disabled copy the game shows for unallocated nodes);
+-- frame_* = PoB's overlay per state. size = half-extents in tree units (PoB
+-- draws each image centred on the node, 2 * size wide).
+local function nodeArt(tree, node)
+	local target = node.targetSize or {}
+	local overlaySize = target.overlay and target.overlay.width or target.width or 0
+	local art = { icon_active = json.null, icon_inactive = json.null, frame_unalloc = json.null,
+		frame_alloc = json.null, frame_path = json.null }
+	local size = { icon = target.width or 0, frame = overlaySize }
+	if node.type == "ClassStart" then
+		size = { icon = 0, frame = 0 } -- PoB draws no node art; the class background shows it
+	elseif node.type == "AscendClassStart" then
+		local middle = "AscendancyMiddle"
+		if node.ascendancyName and tree.secondaryAscendNameMap and tree.secondaryAscendNameMap[node.ascendancyName] then
+			middle = "Azmeri" .. middle
+		end
+		local key = spriteKey(tree, middle)
+		art.frame_unalloc, art.frame_alloc, art.frame_path = key, key, key
+		size = { icon = 0, frame = overlaySize }
+	elseif node.type == "Socket" or node.containJewelSocket then
+		-- The socket frame is PoB's base image (node size); a socketed jewel is the overlay.
+		local overlay = node.overlay or {}
+		art.frame_unalloc = spriteKey(tree, overlay.unalloc)
+		art.frame_alloc = spriteKey(tree, overlay.alloc)
+		art.frame_path = spriteKey(tree, overlay.path)
+		local _, jewel = build.itemsTab:GetSocketAndJewelForNodeID(node.id)
+		if node.alloc and jewel then
+			local name = jewel.baseName
+			if jewel.rarity == "UNIQUE" and assetBases(tree)[jewel.title] then name = jewel.title end
+			art.icon_active = spriteKey(tree, name)
+		end
+		size = { icon = overlaySize, frame = target.width or 0 }
+	else
+		local active = spriteKey(tree, node.icon, "skills")
+		local base = active ~= json.null and active:match("^(.-)|")
+		local disabled = base and assetBases(tree)[node.icon][base .. "-disabled"]
+		art.icon_active = active
+		-- No disabled copy: the active icon is used (PoB tints unallocated icons half grey).
+		art.icon_inactive = disabled and (base .. "-disabled|" .. node.icon) or active
+		local overlay = node.overlay or {}
+		art.frame_unalloc = spriteKey(tree, overlay.unalloc)
+		art.frame_alloc = spriteKey(tree, overlay.alloc)
+		art.frame_path = spriteKey(tree, overlay.path)
+	end
+	return art, size
+end
+
+-- Layout numbers are rounded to keep the multi-megabyte reply smaller.
+local function roundTo(x, digits)
+	local m = 10 ^ digits
+	return math.floor(x * m + 0.5) / m
+end
+
+-- Connector between two shown nodes, mirroring PassiveTree:BuildConnector:
+-- arc = null for a straight line, else a circle arc for canvas
+-- ctx.arc(cx, cy, r, start, end) with anticlockwise = false (angles in
+-- radians, measured from +x towards +y, i.e. clockwise on screen since y
+-- points down; end > start and end - start <= pi).
+local function connectorArc(tree, a, b, connection)
+	local cx, cy, r
+	local orbit = connection.orbit or 0
+	if orbit ~= 0 and tree.orbitRadii[math.abs(orbit) + 1] then
+		r = tree.orbitRadii[math.abs(orbit) + 1] * tree.scaleImage
+		local dx, dy = b.x - a.x, b.y - a.y
+		local dist = math.sqrt(dx * dx + dy * dy)
+		if dist == 0 or dist >= r * 2 then return json.null end
+		local perp = math.sqrt(r * r - (dist * dist) / 4) * (orbit > 0 and 1 or -1)
+		cx = a.x + dx / 2 + perp * (dy / dist)
+		cy = a.y + dy / 2 - perp * (dx / dist)
+	elseif a.g == b.g and a.o == b.o and orbit == 0 then
+		r = (tree.orbitRadii[a.o + 1] or 0) * tree.scaleImage
+		if r <= 0 then return json.null end
+		cx, cy = a.group.x * tree.scaleImage, a.group.y * tree.scaleImage
+	else
+		return json.null
+	end
+	local start = math.atan2(a.y - cy, a.x - cx)
+	local stop = math.atan2(b.y - cy, b.x - cx)
+	local sweep = (stop - start) % (2 * math.pi)
+	if sweep > math.pi then
+		start, sweep = stop, 2 * math.pi - sweep
+	end
+	return { cx = roundTo(cx, 2), cy = roundTo(cy, 2), r = r, start = roundTo(start, 6),
+		["end"] = roundTo(start + sweep, 6) }
+end
+
+local function pathIds(path)
+	local ids, names = {}, {}
+	for i = #path, 1, -1 do -- PoB's node.path is target first; reply tree -> target
+		ids[#ids + 1] = path[i].id
+		names[#names + 1] = path[i].dn or tostring(path[i].id)
+	end
+	return ids, names
+end
+
+function commands.tree_layout()
+	local spec = build.spec
+	local tree = spec.tree
+	local shown = shownAscendancies(spec)
+	local nodes, connections, groups, usedGroups = {}, {}, {}, {}
+	local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+	local ids = {}
+	for id, node in pairs(spec.nodes) do
+		if isShown(node, shown) then ids[#ids + 1] = id end
+	end
+	table.sort(ids)
+	for _, id in ipairs(ids) do
+		local node = spec.nodes[id]
+		local lines = {}
+		for i, line in ipairs(node.sd or {}) do lines[i] = tostring(line) end
+		local sprites, size = nodeArt(tree, node)
+		nodes[#nodes + 1] = { id = id, x = roundTo(node.x, 2), y = roundTo(node.y, 2),
+			name = node.dn or tostring(id), type = treeType(node), icon = orNull(node.icon), stats = lines,
+			group = node.g, orbit = node.o, orbit_index = node.oidx, ascendancy = orNull(node.ascendancyName),
+			class_start = node.type == "ClassStart", sprites = sprites, size = size }
+		usedGroups[node.g] = true
+		local entry = nodes[#nodes]
+		minX, minY = math.min(minX, entry.x), math.min(minY, entry.y)
+		maxX, maxY = math.max(maxX, entry.x), math.max(maxY, entry.y)
+	end
+	-- Unlike PoB (which leaves class-start lines to its class background art),
+	-- class-start connections are kept so the start node joins the tree.
+	local seen = {}
+	for _, id in ipairs(ids) do
+		local a = spec.nodes[id]
+		for _, connection in ipairs(a.connections or {}) do
+			local b = spec.nodes[connection.id]
+			local lo, hi = math.min(id, connection.id), math.max(id, connection.id)
+			local key = lo .. ":" .. hi
+			if b and b ~= a and not seen[key] and isShown(b, shown) and a.ascendancyName == b.ascendancyName then
+				seen[key] = true
+				connections[#connections + 1] = { a = id, b = connection.id, arc = connectorArc(tree, a, b, connection) }
+			end
+		end
+	end
+	local groupIds = {}
+	for gid in pairs(usedGroups) do groupIds[#groupIds + 1] = gid end
+	table.sort(groupIds)
+	for _, gid in ipairs(groupIds) do
+		local group = tree.groups[gid]
+		local bg = group.background
+		groups[#groups + 1] = { id = gid, x = roundTo(group.x * tree.scaleImage, 2),
+			y = roundTo(group.y * tree.scaleImage, 2),
+			background = bg and spriteKey(tree, bg.image) or json.null,
+			background_half = (bg and bg.isHalfImage ~= nil) and true or false }
+	end
+	local radii = {}
+	for i, r in ipairs(tree.orbitRadii) do radii[i] = r * tree.scaleImage end
+	return { version = tostring(spec.treeVersion), orbit_radii = radii, nodes = nodes,
+		connections = connections, groups = groups,
+		bounds = { min_x = minX, min_y = minY, max_x = maxX, max_y = maxY } }
+end
+
+function commands.tree_state()
+	local spec = build.spec
+	local allocated = {}
+	for id in pairs(spec.allocNodes) do allocated[#allocated + 1] = id end
+	table.sort(allocated)
+	local class = spec.tree.classes[spec.curClassId]
+	local used = spec:CountAllocNodes()
+	-- PoB2 only knows the level-100 maximum, not the points this character has.
+	return { allocated = allocated, points_used = used, points_total = json.null,
+		class_start = orNull(class and class.startNodeId), ascendancy = summary().ascendancy }
+end
+
+-- Stats for clicking a node, through PoB's misc calculator as the tree
+-- tooltip does; the build itself is not changed.
+function commands.tree_eval(args)
+	local id = tonumber(args.node_id)
+	local spec = build.spec
+	local node = id and spec.nodes[id]
+	if not node then error("unknown passive node: " .. tostring(args.node_id), 0) end
+	local result = { node_id = id, status = "unreachable", points = 0, path_ids = {}, path_names = {},
+		before = stats(), after = json.null }
+	if node.alloc then
+		result.status = "allocated"
+		if node.type ~= "ClassStart" and node.type ~= "AscendClassStart" then
+			result.after = stats(build.calcsTab:GetMiscCalculator()({ removeNodes = { [node] = true } }))
+		end
+	elseif isShown(node, shownAscendancies(spec)) and node.path and node.path[1] then
+		result.status = "add"
+		result.points = #node.path
+		result.path_ids, result.path_names = pathIds(node.path)
+		local add = {}
+		for _, step in ipairs(node.path) do add[step] = true end
+		result.after = stats(build.calcsTab:GetMiscCalculator()({ addNodes = add }))
+	end
+	return result
+end
+
 -- Obtainable active skill gems with their tags. Tier 0 / missing Tier gems
 -- cannot come from uncut gems and are left out; supports are never listed.
 function commands.skill_gems(args)

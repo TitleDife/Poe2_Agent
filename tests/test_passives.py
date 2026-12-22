@@ -92,3 +92,12 @@ def test_real_passives_nonempty(engine_client, fixture_character):
     assert opts
     assert all(o.points <= 3 for o in opts)
     assert engine_client.request("stats") == before  # passive_eval leaves the build untouched
+
+
+def test_passive_options_carry_node_ids():
+    eng = FakeEngine([cand("Big", [7, 8, 9]), cand("Def", [4])],
+                     {(7, 8, 9): stats(dps=130.0), (4,): stats(ehp=1200.0)})
+    opts = {o.target_name: o for o in analyze_passives(eng, BASE)}
+    assert opts["Big"].node_ids == [7, 8, 9]
+    assert opts["Def"].node_ids == [4]
+    assert opts["Big"].to_dict()["node_ids"] == [7, 8, 9]

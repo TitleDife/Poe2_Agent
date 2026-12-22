@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import sys
 import textwrap
@@ -78,6 +79,8 @@ def test_default_timeouts_per_command(fake_client):
     assert fake_client.default_timeout("load_character") == 10.0
     assert fake_client.default_timeout("load_build_xml") == 10.0
     assert fake_client.default_timeout("list_skills") == 30.0  # group count unknown
+    assert fake_client.default_timeout("tree_layout") == 30.0
+    assert fake_client.default_timeout("tree_eval") == 1.0
     fake_client.request("list_skills", result=[{}, {}, {}])
     assert fake_client.default_timeout("list_skills") == 4.0  # 1.0 + 1.0 * 3 groups
 
@@ -285,3 +288,102 @@ def test_character_groups_carry_support_socket_counts(engine_client, fixture_cha
     assert group["support_slots"] == 3  # 3 sockets on the gem, 3 supports socketed
     assert sum(1 for gem in group["gems"] if gem["is_support"]) == 3
     assert any(g["support_slots"] is not None for g in groups if g["index"] != group["index"])
+
+
+TREE_TYPES = {"normal", "notable", "keystone", "jewel", "attribute", "class_start",
+              "ascendancy_start", "ascendancy"}
+SPRITE_KEYS = {"icon_active", "icon_inactive", "frame_unalloc", "frame_alloc", "frame_path"}
+
+
+@pytest.mark.engine
+def test_tree_layout_shape(engine_client, fixture_character):
+    summary = engine_client.request("load_character", path=str(fixture_character))
+    layout = engine_client.request("tree_layout")
+    nodes = {n["id"]: n for n in layout["nodes"]}
+    assert len(nodes) > 1000
+    assert isinstance(layout["version"], str) and layout["orbit_radii"]
+    for c in layout["connections"]:
+        assert c["a"] in nodes and c["b"] in nodes
+        if c["arc"] is not None:
+            arc = c["arc"]
+            assert set(arc) == {"cx", "cy", "r", "start", "end"} and arc["r"] > 0
+            assert 0 < arc["end"] - arc["start"] <= math.pi + 1e-5  # canvas arc, clockwise
+            for nid, angle in ((c["a"], arc["start"]), (c["b"], arc["end"])):
+                ends = [(arc["cx"] + arc["r"] * math.cos(angle), arc["cy"] + arc["r"] * math.sin(angle))]
+                ends.append((arc["cx"] + arc["r"] * math.cos(arc["start"] + arc["end"] - angle),
+                             arc["cy"] + arc["r"] * math.sin(arc["start"] + arc["end"] - angle)))
+                assert min(math.hypot(nodes[nid]["x"] - x, nodes[nid]["y"] - y) for x, y in ends) < 1
+    assert any(c["arc"] for c in layout["connections"])
+    assert {n["ascendancy"] for n in nodes.values()} <= {None, summary["ascendancy"]}
+    b = layout["bounds"]
+    for n in nodes.values():
+        assert b["min_x"] <= n["x"] <= b["max_x"] and b["min_y"] <= n["y"] <= b["max_y"]
+        assert n["type"] in TREE_TYPES
+        assert set(n["sprites"]) == SPRITE_KEYS
+        assert isinstance(n["stats"], list)
+    assert sum(n["class_start"] for n in nodes.values()) >= 1
+    notable = next(n for n in nodes.values() if n["type"] == "notable" and n["ascendancy"] is None)
+    assert notable["sprites"]["icon_active"] == "skills|" + notable["icon"]
+    assert notable["sprites"]["icon_inactive"] == "skills-disabled|" + notable["icon"]
+    assert notable["sprites"]["frame_alloc"].endswith("|NotableFrameAllocated")
+    groups = {g["id"] for g in layout["groups"]}
+    assert {n["group"] for n in nodes.values()} <= groups
+
+
+@pytest.mark.engine
+def test_tree_state_matches_character(engine_client, fixture_character):
+    summary = engine_client.request("load_character", path=str(fixture_character))
+    state = engine_client.request("tree_state")
+    assert state["allocated"] and state["class_start"] in state["allocated"]
+    assert state["ascendancy"] == summary["ascendancy"]
+    assert 0 < state["points_used"] <= len(state["allocated"])
+    assert state["points_total"] is None or state["points_total"] >= state["points_used"]
+
+
+@pytest.mark.engine
+def test_tree_eval_add_matches_passive_eval(engine_client, fixture_character):
+    engine_client.request("load_character", path=str(fixture_character))
+    before = engine_client.request("stats")
+    cand = max(engine_client.request("passive_candidates", max_points=3), key=lambda c: c["points"])
+    result = engine_client.request("tree_eval", node_id=cand["target_id"])
+    assert result["status"] == "add" and result["node_id"] == cand["target_id"]
+    assert result["path_ids"] == list(reversed(cand["nodes"]))
+    assert result["path_names"] == list(reversed(cand["node_names"]))
+    assert result["points"] == cand["points"]
+    assert result["before"] == before
+    expected = engine_client.request("passive_eval", nodes=cand["nodes"])
+    assert result["after"]["combined_dps"] == pytest.approx(expected["combined_dps"], abs=1e-6)
+    assert engine_client.request("stats") == before
+
+
+@pytest.mark.engine
+def test_tree_eval_allocated_and_unreachable(engine_client, fixture_character):
+    engine_client.request("load_character", path=str(fixture_character))
+    before = engine_client.request("stats")
+    state = engine_client.request("tree_state")
+    layout = engine_client.request("tree_layout")
+    types = {n["id"]: n["type"] for n in layout["nodes"]}
+    picked = next(i for i in state["allocated"] if types.get(i) in ("normal", "notable"))
+    alloc = engine_client.request("tree_eval", node_id=picked)
+    assert alloc["status"] == "allocated" and alloc["path_ids"] == [] and alloc["points"] == 0
+    assert alloc["after"] is not None and alloc["before"] == before
+    start = engine_client.request("tree_eval", node_id=state["class_start"])
+    assert start["status"] == "allocated" and start["after"] is None
+    tree = json.loads((engine_client.runtime_dir / "TreeData" / layout["version"] / "tree.json")
+                      .read_text(encoding="utf-8"))
+    other = next(int(i) for i, n in tree["nodes"].items()
+                 if n.get("ascendancyName") and int(i) not in types)
+    far = engine_client.request("tree_eval", node_id=other)
+    assert far["status"] == "unreachable" and far["after"] is None and far["path_ids"] == []
+    assert far["before"] == before
+    assert engine_client.request("stats") == before
+
+
+@pytest.mark.engine
+def test_tree_eval_unknown_node_errors(engine_client, fixture_character):
+    engine_client.request("load_character", path=str(fixture_character))
+    with pytest.raises(EngineError, match="unknown passive node"):
+        engine_client.request("tree_eval", node_id=999999999)
+    with pytest.raises(EngineError):
+        engine_client.request("tree_eval")
+    assert engine_client.request("ping") == "pong"

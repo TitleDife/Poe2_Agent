@@ -27,7 +27,7 @@ def analyze_passives(engine: Any, base: Stats, max_points: int = 3) -> list[Pass
             cand["target_name"], list(cand["node_names"]), int(cand["points"]),
             _pct(base.combined_dps, after.combined_dps), _pct(base.total_ehp, after.total_ehp),
             after.life - base.life, after.energy_shield - base.energy_shield,
-            after.evasion - base.evasion, "damage"))
+            after.evasion - base.evasion, "damage", [int(i) for i in cand["nodes"]]))
 
     damage = _top(options, lambda o: o.dps_pct)
     taken = {id(o) for o in damage}

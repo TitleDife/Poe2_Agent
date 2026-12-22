@@ -77,6 +77,7 @@ class PassiveOption(_Model):
     es_delta: float
     evasion_delta: float
     kind: str  # "damage" | "defence"
+    node_ids: list[int] = field(default_factory=list)  # same order as node_names
 
 
 @dataclass
