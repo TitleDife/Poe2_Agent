@@ -51,10 +51,12 @@ def test_converts_layers_to_sprites(tmp_path):
     assert set(man["sprites"]) == {"skills|A", "skills|B"}
     b = man["sprites"]["skills|B"]
     assert (b["w"], b["h"]) == (4, 4)
-    sheet = Image.open(out / b["sheet"]).convert("RGBA")
+    with Image.open(out / b["sheet"]) as im:
+        sheet = im.convert("RGBA")
     assert sheet.getpixel((b["x"] + 1, b["y"] + 1))[2] > 200
     a = man["sprites"]["skills|A"]
-    assert Image.open(out / a["sheet"]).convert("RGBA").getpixel((a["x"], a["y"]))[0] > 200
+    with Image.open(out / a["sheet"]) as im:
+        assert im.convert("RGBA").getpixel((a["x"], a["y"]))[0] > 200
 
 
 def test_ready_folder_is_reused(tmp_path):
@@ -103,9 +105,17 @@ def test_real_tree_assets(tmp_path):
           "bytes", sum(f.stat().st_size for f in out.iterdir()))
     man = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     assert len(man["sprites"]) > 1000
-    assert "skills|" + next(k.split("|", 1)[1] for k in man["sprites"]
-                            if k.startswith("skills|")) in man["sprites"]
-    assert any(k.startswith("skills-disabled|") for k in man["sprites"])
+    nodes = json.loads((runtimes[-1] / "TreeData" / "1_0" / "tree.json")
+                       .read_text(encoding="utf-8"))["nodes"]
+    ordered = sorted(nodes.values(), key=lambda n: int(n.get("skill", 0)))
+    picks = [next(n for n in ordered if n.get(flag) and n.get("icon"))
+             for flag in ("isNotable", "isKeystone")]
+    picks.append(next(n for n in ordered if n.get("icon") and not any(
+        n.get(f) for f in ("isNotable", "isKeystone", "isJewelSocket", "isAscendancyStart"))))
+    for node in picks:
+        for base in ("skills", "skills-disabled"):
+            spr = man["sprites"][f"{base}|{node['icon']}"]
+            assert spr["w"] > 0 and spr["h"] > 0
     assert man["images"]
 
 
@@ -126,7 +136,8 @@ def test_list_coords_are_cropped(tmp_path):
     man = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     c = man["sprites"]["skills|Crop"]
     assert (c["w"], c["h"]) == (4, 4)
-    sheet = Image.open(out / c["sheet"]).convert("RGBA")
+    with Image.open(out / c["sheet"]) as im:
+        sheet = im.convert("RGBA")
     px = sheet.getpixel((c["x"], c["y"]))
     assert px[2] > 200 and px[0] < 50  # blue block, not the red one
     assert man["sprites"]["skills|Full"]["w"] == 8
@@ -142,4 +153,53 @@ def test_large_sprites_are_single_files(tmp_path):
     assert one["sheet"] != two["sheet"]
     for s in (one, two):
         assert (s["x"], s["y"], s["w"], s["h"]) == (0, 0, 512, 512)
-        assert Image.open(out / s["sheet"]).size == (512, 512)
+        with Image.open(out / s["sheet"]) as im:
+            assert im.size == (512, 512)
+
+
+def test_concurrent_callers_get_same_folder(tmp_path):
+    import threading
+    rt = _make_runtime(tmp_path / "rt")
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(
+        prepare_tree_assets(rt, "0.27.0", tmp_path / "data"))) for _ in range(2)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert len(results) == 2 and results[0] == results[1] is not None
+    assert (results[0] / ".ready").is_file()
+    assert not list((tmp_path / "data").glob("*.partial*"))
+
+
+def test_rename_collision_returns_ready_target(tmp_path, monkeypatch):
+    rt = _make_runtime(tmp_path / "rt")
+    data = tmp_path / "data"
+    target = data / "tree-assets-0.27.0"
+    orig = Path.rename
+
+    def racing(self, dst):
+        # another process finishes first
+        target.mkdir(parents=True)
+        (target / ".ready").write_text("x")
+        return orig(self, dst)
+
+    monkeypatch.setattr(Path, "rename", racing)
+    assert prepare_tree_assets(rt, "0.27.0", data) == target
+    assert not list(data.glob("*.partial*"))
+
+
+def test_unrelated_sibling_survives_and_bad_version_rejected(tmp_path):
+    rt = _make_runtime(tmp_path / "rt")
+    data = tmp_path / "data"
+    (data / "pob-0.27.0").mkdir(parents=True)
+    assert prepare_tree_assets(rt, "0.27.0", data) is not None
+    assert (data / "pob-0.27.0").is_dir()
+    assert prepare_tree_assets(rt, "../evil", data) is None
+
+
+def test_out_of_bounds_crop_returns_none(tmp_path):
+    layer = _bc1(0xF800) * 4
+    rt = _runtime_with(tmp_path / "rt", "skills_8_8_BC1.dds.zst", _dds(8, 8, [layer]),
+                       {"Bad": [4, 4, 8, 8, 1]})
+    assert prepare_tree_assets(rt, "v", tmp_path / "data") is None

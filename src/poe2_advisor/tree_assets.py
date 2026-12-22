@@ -12,6 +12,9 @@ import logging
 import re
 import shutil
 import struct
+import threading
+import time
+import uuid
 from pathlib import Path
 
 import zstandard
@@ -20,6 +23,8 @@ from PIL import Image
 log = logging.getLogger(__name__)
 
 READY = ".ready"
+_LOCK = threading.Lock()
+_STALE_PARTIAL_SECONDS = 3600
 _MAX_SHEET_WIDTH = 8192
 _SINGLE_FILE_PX = 512  # sprites at least this big on a side get their own PNG
 _BC1 = (71, 72)
@@ -94,6 +99,8 @@ def _build(tree_dir: Path, dest: Path) -> None:
                 x, y, cw, ch, layer = 0, 0, w, h, int(val)
             if not 1 <= layer <= len(layers):
                 raise ValueError(f"{file}: layer {layer} out of range")
+            if x < 0 or y < 0 or cw <= 0 or ch <= 0 or x + cw > w or y + ch > h:
+                raise ValueError(f"{file}: rect for {key!r} outside the layer")
             entries.append((key, layer - 1, x, y, cw, ch))
         small = sorted({e[1] for e in entries if max(e[4], e[5]) < _SINGLE_FILE_PX})
         cols = max(1, min(len(small), _MAX_SHEET_WIDTH // w))
@@ -125,24 +132,45 @@ def _build(tree_dir: Path, dest: Path) -> None:
         json.dumps({"sprites": sprites, "images": images}), encoding="utf-8")
 
 
-def prepare_tree_assets(runtime_dir: Path, pob_version: str, data_dir: Path) -> Path | None:
-    target = data_dir / f"tree-assets-{pob_version}"
-    if (target / READY).is_file():
-        return target
-    tmp = data_dir / f"tree-assets-{pob_version}.partial"
-    try:
-        data_dir.mkdir(parents=True, exist_ok=True)
-        for stale in (tmp, target):
-            shutil.rmtree(stale, ignore_errors=True)
-        tmp.mkdir()
-        _build(_latest_tree_dir(runtime_dir), tmp)
-        (tmp / READY).write_text(pob_version, encoding="utf-8")
-        tmp.rename(target)
-    except Exception:
-        log.exception("tree art conversion failed")
-        shutil.rmtree(tmp, ignore_errors=True)
-        return None
+def _remove_old(data_dir: Path, target: Path) -> None:
+    now = time.time()
     for old in data_dir.glob("tree-assets-*"):
-        if old != target and old.is_dir():
-            shutil.rmtree(old, ignore_errors=True)
-    return target
+        if old == target or not old.is_dir():
+            continue
+        if ".partial" in old.name:
+            try:
+                if now - old.stat().st_mtime < _STALE_PARTIAL_SECONDS:
+                    continue  # may belong to a live caller
+            except OSError:
+                continue
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def prepare_tree_assets(runtime_dir: Path, pob_version: str, data_dir: Path) -> Path | None:
+    if not re.fullmatch(r"[\w.\-]+", pob_version) or ".." in pob_version:
+        log.error("bad pob version for tree assets: %r", pob_version)
+        return None
+    with _LOCK:
+        target = data_dir / f"tree-assets-{pob_version}"
+        if (target / READY).is_file():
+            return target
+        tmp = data_dir / f"tree-assets-{pob_version}.partial-{uuid.uuid4().hex}"
+        try:
+            data_dir.mkdir(parents=True, exist_ok=True)
+            tmp.mkdir()
+            _build(_latest_tree_dir(runtime_dir), tmp)
+            (tmp / READY).write_text(pob_version, encoding="utf-8")
+            if target.exists() and not (target / READY).is_file():
+                shutil.rmtree(target, ignore_errors=True)  # unfinished leftovers
+            try:
+                tmp.rename(target)
+            except OSError:
+                if not (target / READY).is_file():
+                    raise
+                shutil.rmtree(tmp, ignore_errors=True)  # another process won
+        except Exception:
+            log.exception("tree art conversion failed")
+            shutil.rmtree(tmp, ignore_errors=True)
+            return None
+        _remove_old(data_dir, target)
+        return target
