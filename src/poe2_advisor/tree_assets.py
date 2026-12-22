@@ -17,9 +17,6 @@ import time
 import uuid
 from pathlib import Path
 
-import zstandard
-from PIL import Image
-
 log = logging.getLogger(__name__)
 
 READY = ".ready"
@@ -47,38 +44,61 @@ def _level(x: int) -> int:
     return max(1, (x + 3) // 4)
 
 
-def _decode_layers(raw: bytes) -> tuple[int, int, list[Image.Image]]:
-    if raw[:4] != b"DDS " or len(raw) < 148:
-        raise ValueError("not a DX10 DDS")
-    h, w, mips = struct.unpack_from("<3I", raw, 12)[0], struct.unpack_from("<I", raw, 16)[0], \
-        max(1, struct.unpack_from("<I", raw, 28)[0])
-    dxgi, dim, misc, arr, misc2 = struct.unpack_from("<5I", raw, 128)
-    arr = max(1, arr)
-    if dxgi in _RGBA8:
-        def size(mw: int, mh: int) -> int:
-            return mw * mh * 4
-    else:
-        bpb = 8 if dxgi in _BC1 else 16
+def _read_exact(fh, n: int) -> bytes:
+    chunks, left = [], n
+    while left:
+        chunk = fh.read(left)
+        if not chunk:
+            raise ValueError("unexpected DDS size")
+        chunks.append(chunk)
+        left -= len(chunk)
+    return b"".join(chunks)
 
-        def size(mw: int, mh: int) -> int:
-            return _level(mw) * _level(mh) * bpb
-    layer = sum(size(max(1, w >> m), max(1, h >> m)) for m in range(mips))
-    if 148 + layer * arr != len(raw):
-        raise ValueError("unexpected DDS size")
-    hdr = bytearray(raw[:128])
-    struct.pack_into("<I", hdr, 28, 1)
-    struct.pack_into("<I", hdr, 8, struct.unpack_from("<I", hdr, 8)[0] & ~0x20000)
-    prefix = bytes(hdr) + struct.pack("<5I", dxgi, dim, misc, 1, misc2)
-    top = size(w, h)
-    layers = []
-    for i in range(arr):
-        off = 148 + layer * i
-        with Image.open(io.BytesIO(prefix + raw[off:off + top])) as im:
-            layers.append(im.convert("RGBA"))
-    return w, h, layers
+
+class _LayerReader:
+    """Reads one DX10 texture-array layer at a time from a decompressed stream."""
+
+    def __init__(self, fh) -> None:
+        raw = fh.read(148)
+        if len(raw) < 148 or raw[:4] != b"DDS ":
+            raise ValueError("not a DX10 DDS")
+        self._fh = fh
+        h, w = struct.unpack_from("<2I", raw, 12)
+        mips = max(1, struct.unpack_from("<I", raw, 28)[0])
+        dxgi, dim, misc, arr, misc2 = struct.unpack_from("<5I", raw, 128)
+        self.w, self.h, self.count = w, h, max(1, arr)
+        if dxgi in _RGBA8:
+            def size(mw: int, mh: int) -> int:
+                return mw * mh * 4
+        else:
+            bpb = 8 if dxgi in _BC1 else 16
+
+            def size(mw: int, mh: int) -> int:
+                return _level(mw) * _level(mh) * bpb
+        self._layer = sum(size(max(1, w >> m), max(1, h >> m)) for m in range(mips))
+        self._top = size(w, h)
+        hdr = bytearray(raw[:128])
+        struct.pack_into("<I", hdr, 28, 1)
+        struct.pack_into("<I", hdr, 8, struct.unpack_from("<I", hdr, 8)[0] & ~0x20000)
+        self._prefix = bytes(hdr) + struct.pack("<5I", dxgi, dim, misc, 1, misc2)
+
+    def next_layer(self, decode: bool):
+        """Consume the next layer; return it as an RGBA image when decode is set."""
+        data = _read_exact(self._fh, self._layer)
+        if not decode:
+            return None
+        from PIL import Image
+        with Image.open(io.BytesIO(self._prefix + data[:self._top])) as im:
+            return im.convert("RGBA")
+
+    def finish(self) -> None:
+        if self._fh.read(1):
+            raise ValueError("unexpected DDS size")
 
 
 def _build(tree_dir: Path, dest: Path) -> None:
+    import zstandard  # imported here: a missing package means fallback mode, not a crash
+
     tree = json.loads((tree_dir / "tree.json").read_text(encoding="utf-8"))
     sprites: dict[str, dict] = {}
     dctx = zstandard.ZstdDecompressor()
@@ -86,50 +106,75 @@ def _build(tree_dir: Path, dest: Path) -> None:
         base = re.split(r"_\d", file, maxsplit=1)[0]
         if base == "legion":  # Legion jewel art is never drawn on the tree
             continue
-        with open(tree_dir / file, "rb") as fh:
-            raw = dctx.stream_reader(fh).read()
-        w, h, layers = _decode_layers(raw)
-        stem = file.split(".", 1)[0]
-        # value = 1-based layer (whole layer) or [x, y, w, h, layer] (sub-rect)
-        entries = []  # (key, layer index, x, y, w, h)
-        for key, val in coords.items():
-            if isinstance(val, list):
-                x, y, cw, ch, layer = (int(v) for v in val)
-            else:
-                x, y, cw, ch, layer = 0, 0, w, h, int(val)
-            if not 1 <= layer <= len(layers):
-                raise ValueError(f"{file}: layer {layer} out of range")
-            if x < 0 or y < 0 or cw <= 0 or ch <= 0 or x + cw > w or y + ch > h:
-                raise ValueError(f"{file}: rect for {key!r} outside the layer")
-            entries.append((key, layer - 1, x, y, cw, ch))
-        small = sorted({e[1] for e in entries if max(e[4], e[5]) < _SINGLE_FILE_PX})
-        cols = max(1, min(len(small), _MAX_SHEET_WIDTH // w))
-        slot = {layer: n for n, layer in enumerate(small)}
-        if small:
-            rows = (len(small) + cols - 1) // cols
-            sheet = Image.new("RGBA", (cols * w, rows * h), (0, 0, 0, 0))
-            for layer, n in slot.items():
-                sheet.paste(layers[layer], ((n % cols) * w, (n // cols) * h))
-            sheet.save(dest / f"{stem}.png", compress_level=1)
-        singles: dict[tuple, str] = {}
-        for key, layer, x, y, cw, ch in entries:
-            if layer in slot and max(cw, ch) < _SINGLE_FILE_PX:
-                n = slot[layer]
-                sprites[f"{base}|{key}"] = {"sheet": f"{stem}.png", "x": (n % cols) * w + x,
-                                            "y": (n // cols) * h + y, "w": cw, "h": ch}
-                continue
-            name = singles.get((layer, x, y, cw, ch))
-            if name is None:
-                name = f"{stem}-{layer + 1}-{x}-{y}-{cw}-{ch}.png"
-                layers[layer].crop((x, y, x + cw, y + ch)).save(dest / name, compress_level=1)
-                singles[(layer, x, y, cw, ch)] = name
-            sprites[f"{base}|{key}"] = {"sheet": name, "x": 0, "y": 0, "w": cw, "h": ch}
+        with open(tree_dir / file, "rb") as fh, dctx.stream_reader(fh) as zfh:
+            _convert_file(_LayerReader(zfh), file, base, coords, dest, sprites)
     images = {}
     for png in sorted(tree_dir.glob("*.png")):
         shutil.copyfile(png, dest / png.name)
         images[png.stem] = png.name
     (dest / "manifest.json").write_text(
         json.dumps({"sprites": sprites, "images": images}), encoding="utf-8")
+
+
+def _convert_file(reader: _LayerReader, file: str, base: str, coords: dict, dest: Path,
+                  sprites: dict[str, dict]) -> None:
+    from PIL import Image
+
+    w, h = reader.w, reader.h
+    stem = file.split(".", 1)[0]
+    # value = 1-based layer (whole layer) or [x, y, w, h, layer] (sub-rect)
+    entries = []  # (key, layer index, x, y, w, h)
+    for key, val in coords.items():
+        if isinstance(val, list):
+            x, y, cw, ch, layer = (int(v) for v in val)
+        else:
+            x, y, cw, ch, layer = 0, 0, w, h, int(val)
+        if not 1 <= layer <= reader.count:
+            raise ValueError(f"{file}: layer {layer} out of range")
+        if x < 0 or y < 0 or cw <= 0 or ch <= 0 or x + cw > w or y + ch > h:
+            raise ValueError(f"{file}: rect for {key!r} outside the layer")
+        entries.append((key, layer - 1, x, y, cw, ch))
+    small = sorted({e[1] for e in entries if max(e[4], e[5]) < _SINGLE_FILE_PX})
+    cols = max(1, min(len(small), _MAX_SHEET_WIDTH // w))
+    slot = {layer: n for n, layer in enumerate(small)}
+    crops: dict[int, list[tuple[tuple, str]]] = {}  # layer -> [(rect, file name)]
+    singles: dict[tuple, str] = {}
+    for key, layer, x, y, cw, ch in entries:
+        if layer in slot and max(cw, ch) < _SINGLE_FILE_PX:
+            n = slot[layer]
+            sprites[f"{base}|{key}"] = {"sheet": f"{stem}.png", "x": (n % cols) * w + x,
+                                        "y": (n // cols) * h + y, "w": cw, "h": ch}
+            continue
+        name = singles.get((layer, x, y, cw, ch))
+        if name is None:
+            name = f"{stem}-{layer + 1}-{x}-{y}-{cw}-{ch}.png"
+            crops.setdefault(layer, []).append(((x, y, x + cw, y + ch), name))
+            singles[(layer, x, y, cw, ch)] = name
+        sprites[f"{base}|{key}"] = {"sheet": name, "x": 0, "y": 0, "w": cw, "h": ch}
+    sheet = None
+    if small:
+        rows = (len(small) + cols - 1) // cols
+        sheet = Image.new("RGBA", (cols * w, rows * h), (0, 0, 0, 0))
+    try:
+        for layer in range(reader.count):
+            im = reader.next_layer(layer in slot or layer in crops)
+            if im is None:
+                continue
+            try:
+                if layer in slot:
+                    n = slot[layer]
+                    sheet.paste(im, ((n % cols) * w, (n // cols) * h))
+                for rect, name in crops.get(layer, ()):
+                    with im.crop(rect) as part:
+                        part.save(dest / name, compress_level=1)
+            finally:
+                im.close()
+        reader.finish()
+        if sheet is not None:
+            sheet.save(dest / f"{stem}.png", compress_level=1)
+    finally:
+        if sheet is not None:
+            sheet.close()
 
 
 def _remove_old(data_dir: Path, target: Path) -> None:

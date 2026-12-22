@@ -203,3 +203,25 @@ def test_out_of_bounds_crop_returns_none(tmp_path):
     rt = _runtime_with(tmp_path / "rt", "skills_8_8_BC1.dds.zst", _dds(8, 8, [layer]),
                        {"Bad": [4, 4, 8, 8, 1]})
     assert prepare_tree_assets(rt, "v", tmp_path / "data") is None
+
+
+@pytest.mark.parametrize("missing", ["zstandard", "PIL"])
+def test_missing_image_packages_mean_fallback(tmp_path, monkeypatch, missing):
+    import importlib
+    import sys
+
+    import poe2_advisor
+    import poe2_advisor.analysis.service  # noqa: F401  (loaded so it can be restored)
+    rt = _make_runtime(tmp_path / "rt")
+    # keep the package attributes too, so later tests see the original modules
+    monkeypatch.setattr(poe2_advisor, "tree_assets", sys.modules["poe2_advisor.tree_assets"])
+    monkeypatch.setattr(poe2_advisor.analysis, "service",
+                        sys.modules["poe2_advisor.analysis.service"])
+    monkeypatch.setitem(sys.modules, missing, None)  # import raises ImportError
+    monkeypatch.delitem(sys.modules, "poe2_advisor.tree_assets", raising=False)
+    monkeypatch.delitem(sys.modules, "poe2_advisor.analysis.service", raising=False)
+    service = importlib.import_module("poe2_advisor.analysis.service")
+    mod = importlib.import_module("poe2_advisor.tree_assets")
+    assert service.prepare_tree_assets is mod.prepare_tree_assets
+    assert mod.prepare_tree_assets(rt, "0.27.0", tmp_path / "data") is None
+    assert not list((tmp_path / "data").glob("tree-assets-*"))
