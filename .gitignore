@@ -1,0 +1,10 @@
+# Personal character data and PoB2 files: never commit
+poe_api_response.json
+Settings.xml
+*.local.*
+fixtures/private/
+# Python
+__pycache__/
+*.pyc
+.venv/
+.env
