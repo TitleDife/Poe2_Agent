@@ -75,3 +75,11 @@ class PassiveOption(_Model):
     es_delta: float
     evasion_delta: float
     kind: str  # "damage" | "defence"
+
+
+@dataclass
+class PairingOption(_Model):
+    condition_label: str
+    dps_pct: float | None  # None for mechanic-only pairings that were not measured
+    candidate_skills: list[str]  # owned skills first, prefixed "(มีแล้ว) "
+    measured: bool  # True: the gain comes from the engine

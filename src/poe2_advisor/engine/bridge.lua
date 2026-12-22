@@ -375,6 +375,29 @@ function commands.passive_eval(args)
 	return stats(calcFunc({ addNodes = add }))
 end
 
+-- Obtainable active skill gems with their tags. Tier 0 / missing Tier gems
+-- cannot come from uncut gems and are left out; supports are never listed.
+function commands.skill_gems(args)
+	local maxTier = tonumber(args.max_tier)
+	if not maxTier then error("skill_gems needs max_tier:number", 0) end
+	local out = {}
+	for gemId, data in pairs(build.data.gems) do
+		local effect = data.grantedEffect
+		local tier = tonumber(data.Tier)
+		if effect and not effect.support and not (data.tags and data.tags.support)
+			and tier and tier >= 1 and tier <= maxTier then
+			local tags = {}
+			for tag, on in pairs(data.tags or {}) do
+				if on then tags[#tags + 1] = tag end
+			end
+			table.sort(tags)
+			out[#out + 1] = { gem_id = gemId, name = data.name, tier = tier, tags = tags }
+		end
+	end
+	table.sort(out, function(a, b) return a.gem_id < b.gem_id end)
+	return out
+end
+
 local function reply(id, ok, result, err)
 	host_write(json.encode({ id = id, ok = ok, result = orNull(result), error = orNull(err) }))
 end
