@@ -20,3 +20,5 @@ poe2_advisor = ["engine/*.lua", "web/*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["engine: needs real PoB2 >= 0.27.0 and POE2_FIXTURE"]
+# starlette asks for httpx2 in its TestClient; httpx still works.
+filterwarnings = ["ignore:Using `httpx` with `starlette.testclient`"]
