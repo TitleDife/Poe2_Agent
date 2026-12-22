@@ -12,6 +12,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -24,6 +25,33 @@ SECTIONS = ("supports", "pairings", "passives")
 _ACCOUNT_KEY = re.compile(r"account|email|password|token|session", re.I)
 
 Runner = Callable[[list[str], str, float], tuple[int, str]]
+
+
+def _kill_tree(proc: subprocess.Popen[str]) -> None:
+    """Kill the process and its children (claude.cmd shims spawn node as a grandchild)."""
+    if sys.platform == "win32":
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _reap(proc: subprocess.Popen[str]) -> None:
+    """Collect a killed process without letting a stuck pipe holder block us."""
+    try:
+        proc.communicate(timeout=5)
+    except (subprocess.TimeoutExpired, ValueError, OSError):
+        for f in (proc.stdin, proc.stdout):
+            try:
+                if f:
+                    f.close()
+            except (OSError, ValueError):
+                pass
 
 
 class SubprocessRunner:
@@ -45,8 +73,8 @@ class SubprocessRunner:
             out, _ = proc.communicate(stdin_text, timeout=timeout)
             return proc.returncode, out or ""
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
+            _kill_tree(proc)
+            _reap(proc)
             return 124, ""
         finally:
             with self._lock:
@@ -56,10 +84,7 @@ class SubprocessRunner:
         with self._lock:
             procs = list(self._procs)
         for p in procs:
-            try:
-                p.kill()
-            except OSError:
-                pass
+            _kill_tree(p)
 
 
 def sanitize(obj: Any) -> Any:

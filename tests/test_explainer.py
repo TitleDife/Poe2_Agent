@@ -106,3 +106,48 @@ def test_newer_job_cancels_older(tmp_path):
     assert killed
     assert [d[0] for d in done] == ["new"] and done[0][1].status == "ok"
     assert not ev1.is_set()
+
+
+# --- SubprocessRunner (real child processes) ---
+import subprocess as _sp
+import sys
+import time
+
+from poe2_advisor.explainer import SubprocessRunner
+
+_GRANDCHILD = (
+    "import subprocess,sys,time;"
+    "subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
+    "time.sleep(60)"
+)
+
+
+def test_runner_utf8_roundtrip():
+    code, out = SubprocessRunner()(
+        [sys.executable, "-c", "import sys;sys.stdout.buffer.write(sys.stdin.buffer.read())"],
+        "สวัสดี ตัวเลข 12.5", 20)
+    assert code == 0 and out == "สวัสดี ตัวเลข 12.5"
+
+
+def test_runner_timeout_returns_124_promptly_even_with_grandchild():
+    t0 = time.monotonic()
+    code, _ = SubprocessRunner()([sys.executable, "-c", _GRANDCHILD], "", 1.0)
+    assert code == 124
+    assert time.monotonic() - t0 < 15
+
+
+def test_runner_kill_returns_promptly_with_grandchild():
+    runner = SubprocessRunner()
+    result = []
+    t = threading.Thread(target=lambda: result.append(runner([sys.executable, "-c", _GRANDCHILD], "", 60)))
+    t.start()
+    for _ in range(100):
+        if runner._procs:
+            break
+        time.sleep(0.05)
+    time.sleep(0.5)  # let the grandchild spawn
+    t0 = time.monotonic()
+    runner.kill()
+    t.join(15)
+    assert not t.is_alive() and time.monotonic() - t0 < 15
+    assert result and result[0][0] != 0
