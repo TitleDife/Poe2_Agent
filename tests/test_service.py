@@ -113,7 +113,7 @@ def _all_keys(obj):
 
 
 def _support(name):
-    return SupportOption("add", name, "id_" + name, 1, None, 100, 120, 20.0, None, None, False, False)
+    return SupportOption("add", name, "id_" + name, 1, None, 100, 120, 20.0, None, None, False)
 
 
 def _passive(name):

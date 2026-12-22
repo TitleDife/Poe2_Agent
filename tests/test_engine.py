@@ -174,14 +174,25 @@ def test_candidates_exclude_incompatible(engine_client, fixture_character):
     # Blade of Night is a melee attack: spell-only / minion-only supports (tier 1-5) cannot support it.
     # (Heavy Swing requires only SkillType.Melee, so PoB data rates it compatible with Blade of Night.)
     assert candidates and not names & {"Arcane Surge", "Rapid Casting I", "Minion Mastery"}
-    assert set(candidates[0]) == {"gem_id", "name", "tier", "family", "lineage"}
+    assert set(candidates[0]) == {"gem_id", "name", "tier", "family"}
     have = {gem["gem_id"] for gem in group["gems"]}
     assert not have & {c["gem_id"] for c in candidates}
     for c in candidates:
-        assert c["lineage"] or (c["tier"] is not None and 1 <= c["tier"] <= 5)
+        assert c["tier"] is not None and 1 <= c["tier"] <= 5
     low = engine_client.request("support_candidates", group=group["index"], max_tier=1)
-    assert all(c["lineage"] or c["tier"] == 1 for c in low)
+    assert all(c["tier"] == 1 for c in low)
     assert len(low) < len(candidates)
+
+
+@pytest.mark.engine
+def test_support_candidates_exclude_lineage(engine_client, fixture_character):
+    group, _ = _blade_of_night(engine_client, fixture_character)
+    candidates = engine_client.request("support_candidates", group=group["index"], max_tier=5)
+    assert candidates
+    for c in candidates:
+        assert set(c) == {"gem_id", "name", "tier", "family"}
+        assert 1 <= c["tier"] <= 5
+    assert not {c["name"] for c in candidates} & {"Zerphi's Infamy", "Uul-Netol's Embrace"}
 
 
 @pytest.mark.engine

@@ -2,10 +2,10 @@ import json
 
 import pytest
 
-from poe2_advisor.analysis.supports import Blacklist, analyze_supports
+from poe2_advisor.analysis.supports import MAX_PLAIN, Blacklist, analyze_supports
 from poe2_advisor.config import AppConfig
 from poe2_advisor.engine.client import EngineError, EngineTimeout
-from poe2_advisor.models import Gem, SkillGroup
+from poe2_advisor.models import Gem, SkillGroup, SupportOption
 
 
 def gem(name, support=True, family=None, tier=1):
@@ -41,9 +41,8 @@ class FakeEngine:
         raise AssertionError(cmd)
 
 
-def cand(name, family=None, tier=1, lineage=False):
-    return {"gem_id": "id_" + name, "name": name, "tier": tier, "family": family,
-            "lineage": lineage}
+def cand(name, family=None, tier=1):
+    return {"gem_id": "id_" + name, "name": name, "tier": tier, "family": family}
 
 
 @pytest.fixture
@@ -192,3 +191,15 @@ def test_tier_limit_passed_to_engine(bl):
     eng = FakeEngine()
     run(eng, [g], bl, level=20)
     assert ("support_candidates", {"group": 1, "max_tier": 2}) in eng.calls
+
+
+def test_no_lineage_section(bl):
+    g = group(1, "Fireball", [gem("Fireball", False), gem("Bad")])
+    names = [f"C{i}" for i in range(MAX_PLAIN + 4)]
+    eng = FakeEngine(removes={(1, 2): 120.0}, candidates=[cand(n) for n in names],
+                     adds={f"id_{n}": 200.0 + i for i, n in enumerate(names)})
+    opts = run(eng, [g], bl)
+    assert len([o for o in opts if o.kind != "remove"]) == MAX_PLAIN
+    assert any(o.kind == "remove" for o in opts)
+    assert not hasattr(opts[0], "lineage")
+    assert "lineage" not in SupportOption.__dataclass_fields__

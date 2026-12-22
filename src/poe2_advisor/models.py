@@ -63,7 +63,6 @@ class SupportOption(_Model):
     move_from: str | None
     move_from_loss_pct: float | None
     conflict: bool
-    lineage: bool
     needs_socket: bool = False  # an "add" whose free socket is unknown (Jeweller's Orb)
 
 

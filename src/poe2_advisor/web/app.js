@@ -22,7 +22,6 @@ const T = {
   noDirectDamage: "ไม่มีดาเมจตรง",
   unmeasured: "ไม่มีตัวเลข",
   conflict: "ขัดกัน",
-  lineage: "ถ้าเจอ",
   needsSocket: "ต้องเพิ่มช่องด้วย Jeweller's Orb",
   tier: (x) => `ต้องใช้ Uncut Support tier ${x}`,
   moveFrom: (x, y) => `ย้ายมาจาก ${x} (-${y}%)`,
@@ -130,7 +129,6 @@ function supportOption(o) {
   }
   box.append(numbers);
 
-  // tier 0: lineage gems have no uncut tier
   if (o.kind !== "remove" && o.tier > 0) labels.append(label(T.tier(o.tier)));
   if (o.move_from) {
     const loss = o.move_from_loss_pct === null || o.move_from_loss_pct === undefined
@@ -138,7 +136,6 @@ function supportOption(o) {
     labels.append(label(T.moveFrom(o.move_from, loss), true));
   }
   if (o.conflict) labels.append(label(T.conflict, true));
-  if (o.lineage) labels.append(label(T.lineage));
   if (o.kind === "add" && o.needs_socket) labels.append(label(T.needsSocket, true));
   if (labels.childNodes.length) box.append(labels);
   return box;

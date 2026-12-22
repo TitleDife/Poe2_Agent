@@ -16,7 +16,6 @@ MAX_SUPPORTS = 5
 CONFLICT_PCT = 0.5
 MIN_GAIN = 1.005
 MAX_PLAIN = 8
-MAX_LINEAGE = 3
 HANGS_TO_SKIP = 2  # timeouts for one gem, on one PoB2 version, before it is skipped
 
 
@@ -104,7 +103,7 @@ def analyze_supports(engine: Any, groups: list[SkillGroup], main_index: int, lev
         pct = _pct(before, after)
         if pct is not None and pct > CONFLICT_PCT:
             options.append(SupportOption("remove", gem.name, gem.gem_id, gem.tier, None, before,
-                                         after, pct, None, None, True, False))
+                                         after, pct, None, None, True))
 
     # Swap target when no socket is free: the support whose removal costs least.
     measured = [s for s in supports if s[0] in removal_after]
@@ -148,12 +147,10 @@ def analyze_supports(engine: Any, groups: list[SkillGroup], main_index: int, lev
         found.append(SupportOption(
             "swap" if target else "add", cand["name"], gem_id, cand.get("tier"),
             target[1].name if target else None, before, after, _pct(before, after),
-            move_from, loss, False, bool(cand.get("lineage")),
+            move_from, loss, False,
             needs_socket=target is None and not known))
 
     found.sort(key=lambda o: o.dps_after, reverse=True)
-    plain = [o for o in found if not o.lineage][:MAX_PLAIN]
-    lineage = [o for o in found if o.lineage][:MAX_LINEAGE]
-    result = options + plain + lineage
+    result = options + found[:MAX_PLAIN]
     result.sort(key=lambda o: o.dps_after, reverse=True)
     return result

@@ -308,14 +308,14 @@ function commands.support_candidates(args)
 		local out = {}
 		for gemId, data in pairs(build.data.gems) do
 			local effect = data.grantedEffect
-			local lineage = data.tags and data.tags.lineage and true or false
+			local lineage = data.tags and data.tags.lineage
 			local tier = tonumber(data.Tier)
 			if data.tags and data.tags.support and effect and effect.support and not have[gemId]
-				and (lineage or (tier and tier >= 1 and tier <= maxTier)) then
+				and not lineage and tier and tier >= 1 and tier <= maxTier then
 				for _, skill in ipairs(skills) do
 					if calcLib.canGrantedEffectSupportActiveSkill(effect, skill) then
 						out[#out + 1] = { gem_id = gemId, name = data.name, tier = orNull(tier),
-							family = orNull(data.gemFamily), lineage = lineage }
+							family = orNull(data.gemFamily) }
 						break
 					end
 				end
