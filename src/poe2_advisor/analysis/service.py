@@ -66,8 +66,24 @@ def _unavailable_explanation() -> dict[str, Any]:
     return Explanation(status="unavailable", message=MSG_EXPLAIN_UNAVAILABLE).to_dict()
 
 
-class _Superseded(Exception):
-    """A newer trigger arrived; this analysis' results are dropped."""
+class _Superseded(BaseException):
+    """A newer trigger arrived; this analysis' results are dropped.
+
+    A BaseException so that analyzers' and sections' `except Exception` never turn it
+    into a warning: it always unwinds straight to the worker loop.
+    """
+
+
+class _GenerationEngine:
+    """Engine proxy for one analysis: every request first checks the generation, so a
+    newer trigger interrupts a long section after at most one engine request."""
+
+    def __init__(self, service: AnalysisService, gen: int, engine: Any) -> None:
+        self._service, self._gen, self._engine = service, gen, engine
+
+    def request(self, cmd: str, timeout: float | None = None, **args: Any) -> Any:
+        self._service._check(self._gen)
+        return self._engine.request(cmd, timeout, **args)
 
 
 class _Failed(Exception):
@@ -135,7 +151,7 @@ class AnalysisService:
             self._worker = threading.Thread(target=self._run, name="analysis", daemon=True)
             self._worker.start()
         self._rewatch()
-        self._trigger()
+        self._trigger(announce=False)
 
     def stop(self) -> None:
         with self._lock:
@@ -171,7 +187,7 @@ class AnalysisService:
         with self._lock:
             self._source_kind, self._source_path = kind, source
         self._rewatch()
-        self._trigger()
+        self._trigger(source=self._source_label())
 
     def set_main_skill(self, index: int) -> None:
         with self._lock:
@@ -186,14 +202,14 @@ class AnalysisService:
         self.prefs_path.parent.mkdir(parents=True, exist_ok=True)
         self.prefs_path.write_text(json.dumps(prefs, ensure_ascii=False, indent=1),
                                    encoding="utf-8")
-        self._trigger()
+        self._trigger(main_skill=index)
 
     def set_preset(self, name: str) -> None:
         if name not in PRESETS:
             raise ValueError(f"unknown preset: {name}")
         with self._lock:
             self._preset = name
-        self._trigger()
+        self._trigger(preset=name)
 
     def wait_idle(self, timeout: float | None = None) -> bool:
         """True once no trigger is pending or running (used by tests)."""
@@ -203,10 +219,14 @@ class AnalysisService:
 
     # -- triggers --------------------------------------------------------
 
-    def _trigger(self) -> None:
+    def _trigger(self, announce: bool = True, **changes: Any) -> None:
+        """Start a new generation. With announce, publish status "loading" (plus the
+        changed preset/source/main skill) at once, so the UI shows the request landed."""
         with self._wake:
             self._gen += 1
             self._wake.notify_all()
+            if announce and not self._stopping:
+                self._update(status="loading", **changes)
 
     def _rewatch(self) -> None:
         if self._pob is None:
@@ -299,7 +319,7 @@ class AnalysisService:
         fresh = self._blank_state("loading")
         fresh.update(source=source, preset=preset)
         self._replace(gen, fresh)
-        engine = self._engine
+        engine = _GenerationEngine(self, gen, self._engine)
         try:
             if not path.is_file():
                 raise _Failed(MSG_NO_CHARACTER if kind == "character" else MSG_NO_BUILD)

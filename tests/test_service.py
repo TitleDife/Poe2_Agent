@@ -313,6 +313,54 @@ def test_best_is_first_option(harness, monkeypatch):
     assert final["best"] == {"supports": None, "pairings": None, "passives": None}
 
 
+def test_trigger_interrupts_a_running_section(harness, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    real = service_mod.analyze_supports
+
+    def slow_supports(engine, groups, main, level, config, bl):
+        entered.set()
+        while not release.is_set():  # a long section: one engine request after another
+            engine.request("stats")
+            time.sleep(0.01)
+        return real(engine, groups, main, level, config, bl)
+
+    monkeypatch.setattr(service_mod, "analyze_supports", slow_supports)
+    h = harness()
+    h.service.start()
+    assert entered.wait(5)
+    h.service.set_preset("mapping")
+    shown = h.last()  # published synchronously by set_preset
+    assert shown["status"] == "loading" and shown["preset"] == "mapping"
+    try:
+        deadline = time.monotonic() + 5
+        while [c for c, _ in h.engine.sent].count("load_character") < 2:
+            assert time.monotonic() < deadline, "next run waited for the section to finish"
+            time.sleep(0.01)
+        assert not release.is_set()
+        assert h.engine.sent[[i for i, (c, _) in enumerate(h.engine.sent)
+                              if c == "load_character"][1] + 1] == ("set_preset", {"preset": "mapping"})
+    finally:
+        release.set()
+    final = h.wait(lambda s: s["status"] == "ready" and s["preset"] == "mapping")
+    assert all("วิเคราะห์ Support ไม่สำเร็จ" not in s["warnings"] for s in h.published)
+    assert final["warnings"] == []
+
+
+def test_user_triggers_are_announced_at_once(harness, tmp_path):
+    h = harness()
+    h.service.start()
+    h.wait(lambda s: s["status"] == "ready")
+    h.service.wait_idle(5)
+    build = tmp_path / "x.xml"
+    build.write_text("<x/>", encoding="utf-8")
+    h.service.select_source("build", build)
+    assert h.last()["status"] == "loading" and h.last()["source"] == "build:x.xml"
+    h.wait(lambda s: s["status"] == "ready")
+    h.service.wait_idle(5)
+    h.service.set_main_skill(3)
+    assert h.last()["status"] == "loading" and h.last()["main_skill"] == 3
+
+
 def test_failed_section_is_a_warning(harness, monkeypatch):
     def boom(*a):
         raise EngineTimeout("hung")
