@@ -62,3 +62,16 @@ class SupportOption(_Model):
     move_from_loss_pct: float | None
     conflict: bool
     lineage: bool
+
+
+@dataclass
+class PassiveOption(_Model):
+    target_name: str
+    node_names: list[str]  # the unallocated nodes to take, target first (PoB's node.path order)
+    points: int
+    dps_pct: float | None  # None when the base combined DPS is 0
+    ehp_pct: float | None  # None when the base EHP is 0
+    life_delta: float
+    es_delta: float
+    evasion_delta: float
+    kind: str  # "damage" | "defence"

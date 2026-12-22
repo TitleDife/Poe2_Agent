@@ -90,8 +90,9 @@ local function groupInfo(index, group)
 	}
 end
 
-local function stats()
-	local o = build.calcsTab.mainOutput or {}
+-- Stats from a calc output table (default: the build's current main output).
+local function stats(output)
+	local o = output or build.calcsTab.mainOutput or {}
 	local warnings = {}
 	local lines = build.controls.warnings and build.controls.warnings.lines
 	for _, line in ipairs(lines or {}) do warnings[#warnings + 1] = tostring(line) end
@@ -307,6 +308,71 @@ end
 function commands.group_dps(args)
 	local index, group = socketGroup(args)
 	return whatIf(index, group, nil, function() return num(build.calcsTab.mainOutput.CombinedDPS) end)
+end
+
+-- Passive what-ifs. Targets are unallocated, non-ascendancy nodes reachable
+-- within max_points: notables, keystones, and small nodes with at least one
+-- stat that is not a plain attribute (+Str/+Dex/+Int). Attribute travel nodes,
+-- sockets, masteries and start nodes are never targets.
+
+local ATTRIBUTE_ONLY = { "^%+%d+ to Strength$", "^%+%d+ to Dexterity$", "^%+%d+ to Intelligence$",
+	"^%+%d+ to all Attributes$", "^%+%d+ to Strength and Dexterity$",
+	"^%+%d+ to Strength and Intelligence$", "^%+%d+ to Dexterity and Intelligence$" }
+
+local function isAttributeLine(line)
+	for _, pattern in ipairs(ATTRIBUTE_ONLY) do
+		if tostring(line):match(pattern) then return true end
+	end
+	return false
+end
+
+local function isStatNode(node)
+	if node.isAttribute then return false end
+	for _, line in ipairs(node.sd or {}) do
+		if not isAttributeLine(line) then return true end
+	end
+	return false
+end
+
+local function isTarget(node)
+	if node.alloc or node.ascendancyName then return false end
+	if node.type == "Notable" or node.type == "Keystone" then return true end
+	return node.type == "Normal" and isStatNode(node)
+end
+
+function commands.passive_candidates(args)
+	local maxPoints = tonumber(args.max_points)
+	if not maxPoints then error("passive_candidates needs max_points:number", 0) end
+	local out = {}
+	for id, node in pairs(build.spec.nodes) do
+		local dist = node.pathDist
+		if isTarget(node) and dist and dist >= 1 and dist <= maxPoints
+			and node.path and #node.path == dist then
+			local ids, names = {}, {}
+			for i, step in ipairs(node.path) do ids[i], names[i] = step.id, step.dn or tostring(step.id) end
+			out[#out + 1] = { target_id = id, target_name = node.dn or tostring(id),
+				nodes = ids, node_names = names, points = dist }
+		end
+	end
+	table.sort(out, function(a, b) return a.target_id < b.target_id end)
+	return out
+end
+
+-- Stats with the nodes added through PoB's misc calculator (as the tree
+-- tooltip does); the build itself is not changed.
+function commands.passive_eval(args)
+	if type(args.nodes) ~= "table" or not args.nodes[1] then
+		error("passive_eval needs nodes:[id...]", 0)
+	end
+	local add = {}
+	for _, id in ipairs(args.nodes) do
+		local node = build.spec.nodes[tonumber(id)]
+		if not node then error("unknown passive node: " .. tostring(id), 0) end
+		if node.alloc then error("passive node already allocated: " .. tostring(id), 0) end
+		add[node] = true
+	end
+	local calcFunc = build.calcsTab:GetMiscCalculator()
+	return stats(calcFunc({ addNodes = add }))
 end
 
 local function reply(id, ok, result, err)
