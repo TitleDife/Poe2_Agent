@@ -579,6 +579,51 @@ local function pathIds(path)
 	return ids, names
 end
 
+-- Manifest key for a background image: a ddsCoords sprite, else a plain tree
+-- PNG (manifest "images", keyed by file stem).
+local function artKey(tree, name)
+	local key = spriteKey(tree, name)
+	if key ~= json.null then return key end
+	local asset = tree.assets and tree.assets[name]
+	local file = asset and asset[1]
+	return file and file:match("([^/]+)%.png$") or json.null
+end
+
+-- Class and ascendancy background art as PassiveTreeView:Draw places it: each
+-- image centred on (x, y), w x h in tree units (PoB's DrawAsset draws twice
+-- the stored width/height). Order = draw order. PoB also draws BGTreeActive
+-- rotated towards the class start; that rotated quad is left out.
+local function classArt(spec)
+	local tree = spec.tree
+	local out = {}
+	local function add(name, x, y, w, h)
+		local key = artKey(tree, name)
+		if key ~= json.null and w and h and w > 0 and h > 0 then
+			out[#out + 1] = { key = key, x = roundTo(x * tree.scaleImage, 2), y = roundTo(y * tree.scaleImage, 2),
+				w = 2 * w, h = 2 * h }
+		end
+	end
+	local class = tree.classes[spec.curClassId]
+	local bg = class and class.background
+	if bg then
+		local image = bg.image
+		local asc = spec.curAscendClassId ~= 0 and class.classes[spec.curAscendClassId]
+		if asc and asc.background then image = asc.background.image end
+		add(image, bg.x, bg.y, bg.width, bg.height)
+		if bg.bg then add("BGTree", bg.x, bg.y, bg.bg.width, bg.bg.height) end
+	end
+	local shown = shownAscendancies(spec)
+	local names = {}
+	for name in pairs(shown) do names[#names + 1] = name end
+	table.sort(names)
+	for _, name in ipairs(names) do
+		local data = tree.ascendNameMap[name]
+		local abg = data and data.ascendClass.background
+		if abg then add(abg.image, abg.x, abg.y, abg.width, abg.height) end
+	end
+	return out
+end
+
 function commands.tree_layout()
 	local spec = build.spec
 	local tree = spec.tree
@@ -633,7 +678,7 @@ function commands.tree_layout()
 	local radii = {}
 	for i, r in ipairs(tree.orbitRadii) do radii[i] = r * tree.scaleImage end
 	return { version = tostring(spec.treeVersion), orbit_radii = radii, nodes = nodes,
-		connections = connections, groups = groups,
+		connections = connections, groups = groups, class_art = classArt(spec),
 		bounds = { min_x = minX, min_y = minY, max_x = maxX, max_y = maxY } }
 end
 
@@ -644,8 +689,14 @@ function commands.tree_state()
 	table.sort(allocated)
 	local class = spec.tree.classes[spec.curClassId]
 	local used = spec:CountAllocNodes()
+	local granted = {}
+	local env = build.calcsTab.mainEnv
+	for gid in pairs((env and env.grantedPassives) or {}) do
+		if not (spec.nodes[gid] and spec.nodes[gid].alloc) then granted[#granted + 1] = gid end
+	end
+	table.sort(granted)
 	-- PoB2 only knows the level-100 maximum, not the points this character has.
-	return { allocated = allocated, points_used = used, points_total = json.null,
+	return { allocated = allocated, granted = granted, points_used = used, points_total = json.null,
 		class_start = orNull(class and class.startNodeId), ascendancy = summary().ascendancy }
 end
 
@@ -657,12 +708,28 @@ function commands.tree_eval(args)
 	local node = id and spec.nodes[id]
 	if not node then error("unknown passive node: " .. tostring(args.node_id), 0) end
 	local result = { node_id = id, status = "unreachable", points = 0, path_ids = {}, path_names = {},
-		before = stats(), after = json.null }
+		depends_ids = {}, before = stats(), after = json.null, after_with_dependents = json.null }
+	local env = build.calcsTab.mainEnv
 	if node.alloc then
 		result.status = "allocated"
 		if node.type ~= "ClassStart" and node.type ~= "AscendClassStart" then
-			result.after = stats(build.calcsTab:GetMiscCalculator()({ removeNodes = { [node] = true } }))
+			local calcFunc = build.calcsTab:GetMiscCalculator()
+			result.after = stats(calcFunc({ removeNodes = { [node] = true } }))
+			-- As the tooltip does (PassiveTreeView AddNodeTooltip): node.depends holds the node
+			-- and every allocated node that would be cut off with it.
+			local depends = node.depends or {}
+			local remove = {}
+			for _, dep in ipairs(depends) do
+				remove[dep] = true
+				if dep ~= node then result.depends_ids[#result.depends_ids + 1] = dep.id end
+			end
+			table.sort(result.depends_ids)
+			if #depends > 1 then result.after_with_dependents = stats(calcFunc({ removeNodes = remove })) end
 		end
+	elseif env and env.grantedPassives and env.grantedPassives[id] then
+		-- Granted by an item: PoB removes it by id (the isGranted tooltip branch).
+		result.status = "granted"
+		result.after = stats(build.calcsTab:GetMiscCalculator()({ removeNodes = { [id] = true } }))
 	elseif isShown(node, shownAscendancies(spec)) and node.path and node.path[1] then
 		result.status = "add"
 		result.points = #node.path

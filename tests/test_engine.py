@@ -387,3 +387,94 @@ def test_tree_eval_unknown_node_errors(engine_client, fixture_character):
     with pytest.raises(EngineError):
         engine_client.request("tree_eval")
     assert engine_client.request("ping") == "pong"
+
+
+def _runtime_tree(engine_client, layout):
+    path = engine_client.runtime_dir / "TreeData" / layout["version"] / "tree.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.engine
+def test_tree_eval_allocated_reports_dependents(engine_client, fixture_character):
+    engine_client.request("load_character", path=str(fixture_character))
+    before = engine_client.request("stats")
+    state = engine_client.request("tree_state")
+    types = {n["id"]: n["type"] for n in engine_client.request("tree_layout")["nodes"]}
+    allocated = set(state["allocated"])
+    leaf = None
+    mid = None
+    for node_id in state["allocated"]:
+        if types.get(node_id) not in ("normal", "attribute", "notable"):
+            continue
+        result = engine_client.request("tree_eval", node_id=node_id)
+        assert result["status"] == "allocated"
+        assert node_id not in result["depends_ids"] and set(result["depends_ids"]) <= allocated
+        if result["depends_ids"] and mid is None:
+            mid = result
+        if not result["depends_ids"] and leaf is None:
+            leaf = result
+        if mid and leaf:
+            break
+    assert mid is not None and leaf is not None
+    assert mid["after_with_dependents"] is not None
+    assert set(mid["after_with_dependents"]) == set(before)
+    assert leaf["after_with_dependents"] is None
+    assert engine_client.request("stats") == before
+
+
+@pytest.mark.engine
+def test_tree_eval_granted_passives(engine_client, fixture_character):
+    engine_client.request("load_character", path=str(fixture_character))
+    granted = engine_client.request("tree_state")["granted"]
+    if not granted:
+        pytest.skip("fixture has no item-granted passives (code-level guard only)")
+    result = engine_client.request("tree_eval", node_id=granted[0])
+    assert result["status"] == "granted" and result["after"] is not None
+
+
+@pytest.mark.engine
+def test_tree_layout_class_art(engine_client, fixture_character):
+    import re
+
+    engine_client.request("load_character", path=str(fixture_character))
+    layout = engine_client.request("tree_layout")
+    tree = _runtime_tree(engine_client, layout)
+    keys = set()
+    for file, coords in tree["ddsCoords"].items():
+        base = re.split(r"_\d", file, maxsplit=1)[0]
+        keys.update(f"{base}|{name}" for name in coords)
+    art = layout["class_art"]
+    assert len(art) >= 2  # class background + tree centre, plus the ascendancy's
+    for a in art:
+        assert set(a) == {"key", "x", "y", "w", "h"} and a["w"] > 0 and a["h"] > 0
+        assert a["key"] in keys
+    assert "ascendancy-background|ClassesAssassin" in {a["key"] for a in art}
+
+
+@pytest.mark.engine
+def test_tree_layout_arc_centres_follow_pob(engine_client, fixture_character):
+    engine_client.request("load_character", path=str(fixture_character))
+    layout = engine_client.request("tree_layout")
+    tree = _runtime_tree(engine_client, layout)
+    orbit_of = {(int(i), c["id"]): c["orbit"] for i, n in tree["nodes"].items()
+                for c in n.get("connections", [])}
+    nodes = {n["id"]: n for n in layout["nodes"]}
+    groups = {g["id"]: g for g in layout["groups"]}
+    same, cross = 0, 0
+    for c in layout["connections"]:
+        arc, a, b = c["arc"], nodes[c["a"]], nodes[c["b"]]
+        orbit = orbit_of.get((c["a"], c["b"]))
+        if arc is None or orbit is None:
+            continue
+        if orbit == 0:
+            assert a["group"] == b["group"] and a["orbit"] == b["orbit"]
+            g = groups[a["group"]]
+            assert abs(arc["cx"] - g["x"]) < 1e-6 and abs(arc["cy"] - g["y"]) < 1e-6
+            same += 1
+        else:
+            dx, dy = b["x"] - a["x"], b["y"] - a["y"]
+            mx, my = a["x"] + dx / 2, a["y"] + dy / 2
+            side = (arc["cx"] - mx) * dy - (arc["cy"] - my) * dx
+            assert side * orbit > 0  # PoB: centre = mid + perp * (dy, -dx) / dist, sign(perp) = sign(orbit)
+            cross += 1
+    assert same > 100 and cross > 100
