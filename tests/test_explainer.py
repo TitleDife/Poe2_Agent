@@ -222,3 +222,11 @@ def test_cache_key_includes_allocated_set(tmp_path):
     other = dict(TREE, allocated_notables=["Heart of Ice", "Other"])
     assert ex.cached(dict(ANALYSIS, tree=other)) is None
     assert ex.cached(dict(ANALYSIS, tree=TREE)) is not None
+
+
+def test_prompt_example_has_tree_summary_only_with_tree():
+    from poe2_advisor.explainer import build_prompt
+    with_tree = build_prompt({"tree": {"allocated_notables": ["Heart of Ice"]}, "supports": []})
+    assert '"passives":[...],"tree_summary":""}' in with_tree
+    without = build_prompt({"supports": []})
+    assert "tree_summary" not in without and '"passives":[...]}' in without

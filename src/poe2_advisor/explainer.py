@@ -127,7 +127,8 @@ def build_prompt(data: dict[str, Any]) -> str:
         "- อธิบายกลไกเกมที่อยู่เบื้องหลังแต่ละตัวเลือก\n"
         "- ตอบเป็น JSON เท่านั้น ไม่มีข้อความอื่น ตามรูปแบบนี้:\n"
         '{"supports":[{"title":"","why":"","pros":[""],"cons":[""],"option_ref":0}],'
-        '"pairings":[...],"passives":[...]}\n'
+        '"pairings":[...],"passives":[...]'
+        + (',"tree_summary":""' if "tree" in data else "") + "}\n"
         "option_ref คือ index (เริ่มที่ 0) ของตัวเลือกในลิสต์ของหมวดนั้น\n"
         + (TREE_RULE if "tree" in data else "") + "\n"
         "ข้อมูลวิเคราะห์:\n" + json.dumps(data, ensure_ascii=False, sort_keys=True)
