@@ -82,14 +82,14 @@ def test_default_timeouts_per_command(fake_client):
     assert fake_client.default_timeout("tree_layout") == 30.0
     assert fake_client.default_timeout("tree_eval") == 1.0
     fake_client.request("list_skills", result=[{}, {}, {}])
-    assert fake_client.default_timeout("list_skills") == 4.0  # 1.0 + 1.0 * 3 groups
+    assert fake_client.default_timeout("list_skills") == 7.0  # 1.0 + 2.0 * 3 groups
 
 
 def test_slow_commands_use_their_default_timeouts(fake_client):
     fake_client.start()
     assert fake_client.request("load_character", sleep=1.5) == {"cmd": "load_character", "args": {"sleep": 1.5}}
     assert fake_client.request("list_skills", sleep=1.5, result=[{}]) == [{}]
-    assert fake_client.request("list_skills", sleep=1.5, result=[{}]) == [{}]  # 1.0 + 1 group
+    assert fake_client.request("list_skills", sleep=1.5, result=[{}]) == [{}]  # 1.0 + 2.0 * 1 group
     with pytest.raises(EngineTimeout):
         fake_client.request("ping", sleep=1.5)
     assert fake_client.request("ping", sleep=1.5, timeout=5.0) == {"cmd": "ping", "args": {"sleep": 1.5}}

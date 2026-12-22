@@ -17,8 +17,9 @@ from ..models import SkillGroup
 
 # Commands replayed after a restart (besides the last load_*).
 REPLAYED_SETTINGS = ("set_main_skill", "set_preset")
-# list_skills recalculates once per skill group: its default timeout scales with the count.
-LIST_SKILLS_PER_GROUP_S = 1.0
+# list_skills recalculates once per skill group: its default timeout scales with the count
+# (2 s a group leaves headroom when the game competes for the CPU).
+LIST_SKILLS_PER_GROUP_S = 2.0
 LIST_SKILLS_UNKNOWN_S = 30.0
 # tree_layout serialises the whole tree (~2 s, ~3.7 MB on PoB2 0.27): too close to the 5 s default.
 TREE_LAYOUT_S = 30.0

@@ -203,3 +203,17 @@ def test_no_lineage_section(bl):
     assert any(o.kind == "remove" for o in opts)
     assert not hasattr(opts[0], "lineage")
     assert "lineage" not in SupportOption.__dataclass_fields__
+
+
+def test_socketed_lineage_gem_still_gets_a_remove_option(bl):
+    # support_candidates never offers lineage gems, but a socketed one is still measured.
+    lineage = Gem("Rakiata's Flow", "Metadata/Items/Gems/SupportGemRakiatasFlow", True, True,
+                  None, "RakiatasFlow")
+    g = group(1, "Fireball", [gem("Fireball", False), lineage], slots=1)
+    eng = FakeEngine(removes={(1, 2): 130.0}, candidates=[cand("Good")], adds={"id_Good": 140.0})
+    opts = run(eng, [g], bl)
+    remove = next(o for o in opts if o.kind == "remove")
+    assert remove.gem_name == "Rakiata's Flow" and remove.conflict
+    assert remove.pct == pytest.approx(30.0)
+    swap = next(o for o in opts if o.kind == "swap")  # also the gem to swap out
+    assert swap.gem_name == "Good" and swap.replaces == "Rakiata's Flow"

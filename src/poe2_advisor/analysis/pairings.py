@@ -1,10 +1,14 @@
 """Skill pairing analysis: which enemy conditions raise DPS, and which skills can cause them."""
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from ..config import AppConfig, max_tier
+from ..engine.client import EngineTimeout
 from ..models import PairingOption, SkillGroup, Stats
+
+log = logging.getLogger(__name__)
 
 MIN_GAIN_PCT = 1.0
 TOP_CONDITIONS = 4
@@ -29,14 +33,25 @@ CONDITIONS: list[tuple[str, str, list[str]]] = [
 ]
 
 
+def _measure_once(engine: Any, var: str) -> Stats:
+    try:
+        return Stats(**engine.request("set_condition", var=var, value=True))
+    finally:
+        engine.request("set_condition", var=var, value=False)
+
+
 def _measure(engine: Any, var: str) -> Stats:
     """DPS with the condition on; the condition is always switched off again. Other
-    threads (tree node evaluations) never see the engine with the condition on."""
+    threads (tree node evaluations) never see the engine with the condition on.
+
+    A timeout (the game competing for the CPU; the client restarts the worker) is
+    retried once, whole on/off pair; a second one propagates."""
     with engine.exclusive():
         try:
-            return Stats(**engine.request("set_condition", var=var, value=True))
-        finally:
-            engine.request("set_condition", var=var, value=False)
+            return _measure_once(engine, var)
+        except EngineTimeout:
+            log.warning("pairing %s timed out; retrying once", var)
+            return _measure_once(engine, var)
 
 
 def _candidates(tags: list[str], owned: dict[str, set[str]], obtainable: list[dict]) -> list[str]:

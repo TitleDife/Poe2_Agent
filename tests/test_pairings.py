@@ -6,6 +6,7 @@ import pytest
 
 from poe2_advisor.analysis.pairings import CONDITIONS, analyze_pairings
 from poe2_advisor.config import AppConfig
+from poe2_advisor.engine.client import EngineTimeout
 from poe2_advisor.models import Gem, SkillGroup, Stats
 
 BASE = Stats(total_dps=100.0, combined_dps=100.0, total_ehp=1000.0, life=500.0,
@@ -155,3 +156,35 @@ def test_other_threads_wait_until_the_condition_is_restored():
     assert eng.seen == [set()]
     first = next(i for i, (c, _) in enumerate(eng.calls) if c == "set_condition")
     assert eng.calls[first + 1][0] == "set_condition"  # nothing slipped in between
+
+
+class TimeoutEngine(FakeEngine):
+    """The condition request times out `timeouts` times (the client restarts the worker)."""
+
+    def __init__(self, gains, timeouts, on_var="conditionEnemyShocked"):
+        super().__init__(gains)
+        self.timeouts, self.on_var = timeouts, on_var
+
+    def request(self, cmd, timeout=None, **args):
+        if cmd == "set_condition" and args["value"] and args["var"] == self.on_var \
+                and self.timeouts > 0:
+            self.timeouts -= 1
+            self.calls.append((cmd, args))
+            raise EngineTimeout("slow")
+        return super().request(cmd, timeout, **args)
+
+
+def test_one_timeout_is_retried():
+    eng = TimeoutEngine({"conditionEnemyShocked": 20.0}, timeouts=1)
+    opts = analyze_pairings(eng, BASE, [], 100, AppConfig())
+    assert [o.condition_label for o in opts] == ["ศัตรูติด Shock"]
+    shocked = [a["value"] for c, a in eng.calls
+               if c == "set_condition" and a["var"] == "conditionEnemyShocked"]
+    assert shocked == [True, False, True, False]  # whole on/off pair again
+
+
+def test_second_timeout_propagates():
+    eng = TimeoutEngine({}, timeouts=2)
+    with pytest.raises(EngineTimeout):
+        analyze_pairings(eng, BASE, [], 100, AppConfig())
+    assert eng.calls[-1] == ("set_condition", {"var": "conditionEnemyShocked", "value": False})
