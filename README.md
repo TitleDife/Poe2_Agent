@@ -2,7 +2,7 @@
 
 Second-screen advisor for Path of Exile 2: skill pairings, support gems, DPS what-if and next passive nodes, using Path of Building 2's calculation engine and Claude Code for explanations.
 
-Status: design phase. See [docs/2026-12-22-poe2-advisor-design.md](docs/2026-12-22-poe2-advisor-design.md).
+Status: v1 ready. Design: [docs/2026-12-22-poe2-advisor-design.md](docs/2026-12-22-poe2-advisor-design.md).
 
 ## วิธีใช้งาน
 
