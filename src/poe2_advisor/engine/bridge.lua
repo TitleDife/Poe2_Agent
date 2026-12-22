@@ -244,6 +244,31 @@ local function whatIf(index, group, edit, fn)
 	return result
 end
 
+-- Stats with edit(group) applied, computed by PoB's misc calculator the way the
+-- gem dropdown previews a gem (GemSelectControl:CalcOutputWithThisGem): no
+-- BuildOutput, so the build's outputs never change. A group that is not the
+-- main one is calculated as main through the calculator's mainSocketGroup
+-- override. The gem list, main group and active skill choice are restored even
+-- on error.
+local function miscWhatIf(index, group, edit)
+	local main = build.mainSocketGroup
+	local gems, enabled = {}, {}
+	for i, gem in ipairs(group.gemList) do gems[i], enabled[i] = gem, gem.enabled end
+	local mainActive, mainActiveCalcs = group.mainActiveSkill, group.mainActiveSkillCalcs
+	local ok, result = pcall(function()
+		if edit then edit(group) end
+		local calcFunc = build.calcsTab:GetMiscCalculator()
+		local override = index ~= main and { mainSocketGroup = index } or nil
+		return stats(calcFunc(override, false))
+	end)
+	for i = #group.gemList, 1, -1 do group.gemList[i] = nil end
+	for i, gem in ipairs(gems) do gem.enabled = enabled[i]; group.gemList[i] = gem end
+	group.mainActiveSkill, group.mainActiveSkillCalcs = mainActive, mainActiveCalcs
+	build.mainSocketGroup = main
+	if not ok then error(result, 0) end
+	return result
+end
+
 local function groupActiveSkills(group)
 	local found = {}
 	local env = build.calcsTab.mainEnv
@@ -288,7 +313,7 @@ end
 function commands.support_remove(args)
 	local index, group = socketGroup(args)
 	local gi = gemIndex(group, args.gem_index, "gem_index")
-	return whatIf(index, group, function(g) g.gemList[gi].enabled = false end, stats)
+	return miscWhatIf(index, group, function(g) g.gemList[gi].enabled = false end)
 end
 
 function commands.support_add(args)
@@ -298,16 +323,18 @@ function commands.support_add(args)
 		error("unknown support gem: " .. tostring(args.gem_id), 0)
 	end
 	local replace = args.replace_index ~= nil and gemIndex(group, args.replace_index, "replace_index") or nil
-	local gem = { nameSpec = data.name, gemId = args.gem_id, level = 1, quality = 0, enabled = true,
-		enableGlobal1 = true, enableGlobal2 = true, count = 1, corruptLevel = 0, support = true }
-	return whatIf(index, group, function(g)
+	-- gemData/skillId set directly, as ProcessSocketGroup would, so the calculator sees the gem.
+	local gem = { nameSpec = data.name, gemId = args.gem_id, skillId = data.grantedEffectId, gemData = data,
+		level = 1, quality = 0, enabled = true, enableGlobal1 = true, enableGlobal2 = true, count = 1,
+		corruptLevel = 0, support = true }
+	return miscWhatIf(index, group, function(g)
 		if replace then g.gemList[replace] = gem else g.gemList[#g.gemList + 1] = gem end
-	end, stats)
+	end)
 end
 
 function commands.group_dps(args)
 	local index, group = socketGroup(args)
-	return whatIf(index, group, nil, function() return num(build.calcsTab.mainOutput.CombinedDPS) end)
+	return miscWhatIf(index, group, nil).combined_dps
 end
 
 -- Passive what-ifs. Targets are unallocated, non-ascendancy nodes reachable

@@ -216,3 +216,53 @@ def test_add_then_state_restored(engine_client, fixture_character):
     with pytest.raises(EngineError):
         engine_client.request("support_add", group=group["index"], gem_id="no/such/gem", replace_index=None)
     assert engine_client.request("stats") == before
+
+
+# Supports whose what-if hung PoB on the fixture (see the user's hang blacklist).
+_HANGS = {"MorrigansInsight", "RapidAttacks", "VarashtasBlessing"}
+
+
+def _safe_candidates(engine_client, group):
+    candidates = engine_client.request("support_candidates", group=group["index"], max_tier=5)
+    return [c for c in candidates if not any(h in c["gem_id"] for h in _HANGS)]
+
+
+@pytest.mark.engine
+def test_add_changes_dps_for_damage_support(engine_client, fixture_character):
+    group, _ = _blade_of_night(engine_client, fixture_character)
+    base = engine_client.request("group_dps", group=group["index"])
+    assert base == pytest.approx(group["dps"])
+    changed = None
+    for candidate in _safe_candidates(engine_client, group)[:40]:
+        added = engine_client.request("support_add", group=group["index"],
+                                      gem_id=candidate["gem_id"], replace_index=None)
+        if added["combined_dps"] > base * 1.005:
+            changed = added
+            break
+    assert changed is not None and changed["combined_dps"] != base
+
+
+@pytest.mark.engine
+def test_group_dps_matches_list_skills_for_every_group(engine_client, fixture_character):
+    engine_client.request("load_character", path=str(fixture_character))
+    groups = engine_client.request("list_skills")
+    before = engine_client.request("stats")
+    for g in groups:
+        assert engine_client.request("group_dps", group=g["index"]) == pytest.approx(g["dps"], rel=0.01)
+    assert engine_client.request("stats") == before
+    assert _gem_lists(engine_client.request("list_skills")) == _gem_lists(groups)
+
+
+@pytest.mark.engine
+def test_support_add_is_fast(engine_client, fixture_character):
+    import time
+
+    group, _ = _blade_of_night(engine_client, fixture_character)
+    engine_client.request("set_main_skill", index=group["index"])
+    candidates = _safe_candidates(engine_client, group)[:20]
+    assert len(candidates) == 20
+    start = time.perf_counter()
+    for candidate in candidates:
+        engine_client.request("support_add", group=group["index"], gem_id=candidate["gem_id"],
+                              replace_index=None)
+    assert (time.perf_counter() - start) / 20 < 0.3
