@@ -15,6 +15,9 @@ from ..config import AppConfig
 
 # Commands replayed after a restart (besides the last load_*). set_preset arrives in Task 4.
 REPLAYED_SETTINGS = ("set_main_skill", "set_preset")
+# list_skills recalculates once per skill group: its default timeout scales with the count.
+LIST_SKILLS_PER_GROUP_S = 1.0
+LIST_SKILLS_UNKNOWN_S = 30.0
 _EOF = object()
 
 
@@ -38,6 +41,7 @@ class EngineClient:
         self._lines: queue.Queue[Any] = queue.Queue()
         self._stderr: collections.deque[str] = collections.deque(maxlen=40)
         self._next_id = 0
+        self._group_count: int | None = None  # from the last successful list_skills
         self._lock = threading.RLock()
         # Replay log: the last load_* and the settings sent after it, in order.
         self._load: tuple[str, dict[str, Any], float | None] | None = None
@@ -98,7 +102,19 @@ class EngineClient:
             elif cmd in REPLAYED_SETTINGS:
                 self._settings.pop(cmd, None)
                 self._settings[cmd] = (args, timeout)
+            elif cmd == "list_skills" and isinstance(result, list):
+                self._group_count = len(result)
             return result
+
+    def default_timeout(self, cmd: str) -> float:
+        """Timeout used when request() gets timeout=None."""
+        if cmd.startswith("load_"):
+            return self.config.engine_startup_timeout_s
+        if cmd == "list_skills":
+            if self._group_count is None:
+                return LIST_SKILLS_UNKNOWN_S
+            return self.config.engine_timeout_s + LIST_SKILLS_PER_GROUP_S * self._group_count
+        return self.config.engine_timeout_s
 
     def _call(self, cmd: str, args: dict[str, Any], timeout: float | None) -> Any:
         assert self._proc is not None and self._proc.stdin is not None
@@ -111,7 +127,7 @@ class EngineClient:
         except OSError as exc:
             self._kill()
             raise EngineError(f"engine worker is not running ({exc})") from exc
-        limit = self.config.engine_timeout_s if timeout is None else timeout
+        limit = self.default_timeout(cmd) if timeout is None else timeout
         msg = self._wait(self._lines, limit, lambda m: m.get("id") == req_id, cmd)
         if not msg.get("ok"):
             raise EngineError(str(msg.get("error") or "unknown engine error"))

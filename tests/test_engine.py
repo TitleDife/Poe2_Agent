@@ -19,10 +19,12 @@ FAKE_WORKER = textwrap.dedent('''
         print("noise before reply", flush=True)
         if cmd == "hang":
             time.sleep(60)
+        time.sleep(args.get("sleep", 0))
         if cmd == "fail":
             resp = {"id": req["id"], "ok": False, "result": None, "error": "boom"}
         else:
-            resp = {"id": req["id"], "ok": True, "result": {"cmd": cmd, "args": args}, "error": None}
+            result = args["result"] if "result" in args else {"cmd": cmd, "args": args}
+            resp = {"id": req["id"], "ok": True, "result": result, "error": None}
         print(json.dumps(resp), flush=True)
 ''')
 
@@ -67,6 +69,26 @@ def test_restart_replays_load_and_settings(fake_client, tmp_path):
     fake_client._call = lambda cmd, args, timeout: sent.append((cmd, args)) or original(cmd, args, timeout)
     fake_client.restart()
     assert sent == [("load_character", {"path": "a.json"}), ("set_main_skill", {"index": 3})]
+
+
+def test_default_timeouts_per_command(fake_client):
+    fake_client.start()  # fixture config: engine_timeout_s=1.0, startup 10.0
+    assert fake_client.default_timeout("ping") == 1.0
+    assert fake_client.default_timeout("load_character") == 10.0
+    assert fake_client.default_timeout("load_build_xml") == 10.0
+    assert fake_client.default_timeout("list_skills") == 30.0  # group count unknown
+    fake_client.request("list_skills", result=[{}, {}, {}])
+    assert fake_client.default_timeout("list_skills") == 4.0  # 1.0 + 1.0 * 3 groups
+
+
+def test_slow_commands_use_their_default_timeouts(fake_client):
+    fake_client.start()
+    assert fake_client.request("load_character", sleep=1.5) == {"cmd": "load_character", "args": {"sleep": 1.5}}
+    assert fake_client.request("list_skills", sleep=1.5, result=[{}]) == [{}]
+    assert fake_client.request("list_skills", sleep=1.5, result=[{}]) == [{}]  # 1.0 + 1 group
+    with pytest.raises(EngineTimeout):
+        fake_client.request("ping", sleep=1.5)
+    assert fake_client.request("ping", sleep=1.5, timeout=5.0) == {"cmd": "ping", "args": {"sleep": 1.5}}
 
 
 @pytest.mark.engine
