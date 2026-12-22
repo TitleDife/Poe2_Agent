@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from poe2_advisor.config import AppConfig
-from poe2_advisor.engine.client import EngineClient, EngineError, EngineTimeout
+from poe2_advisor.engine.client import EngineClient, EngineError, EngineTimeout, default_main_skill
+from poe2_advisor.models import Gem, SkillGroup
 
 FAKE_WORKER = textwrap.dedent('''
     import json, sys, time
@@ -111,3 +112,44 @@ def test_real_engine_lists_shadow_skills(engine_client, fixture_character):
     with pytest.raises(EngineError):
         engine_client.request("set_main_skill", index=999)
     assert engine_client.request("ping") == "pong"
+
+
+def _group(index, label, dps, gem_id="Metadata/Items/Gem/SkillGem"):
+    gem = Gem(name=label, gem_id=gem_id, is_support=False, enabled=True, tier=None, family=None)
+    return SkillGroup(index=index, label=label, gems=[gem], dps=dps, support_slots=None)
+
+
+def test_default_main_skill_skips_default_attack():
+    groups = [_group(1, "Dagger Stab", 205), _group(2, "Blade of Night", 88)]
+    assert default_main_skill(groups) == 2
+    by_gem = [_group(1, "Strike", 300, "Metadata/Items/Gem/SkillGemPlayerDefault"), _group(2, "Bolt", 10)]
+    assert default_main_skill(by_gem) == 2
+    only_default = [_group(1, "Default Attack", 5), _group(2, "Dagger Stab", 9)]
+    assert default_main_skill(only_default) == 2  # fallback: highest dps
+
+
+@pytest.mark.engine
+def test_preset_changes_dps(engine_client, fixture_character):
+    engine_client.request("load_character", path=str(fixture_character))
+    groups = engine_client.request("list_skills")
+    best = max(groups, key=lambda g: g["dps"] if not g["label"].startswith("Dagger Stab") else -1)
+    engine_client.request("set_main_skill", index=best["index"])
+    engine_client.request("set_preset", preset="boss")
+    boss = engine_client.request("stats")["combined_dps"]
+    engine_client.request("set_preset", preset="mapping")
+    mapping = engine_client.request("stats")["combined_dps"]
+    assert boss != mapping
+    with pytest.raises(EngineError):
+        engine_client.request("set_preset", preset="nope")
+    engine_client.request("set_preset", preset="boss")
+
+
+@pytest.mark.engine
+def test_condition_roundtrip(engine_client, fixture_character):
+    engine_client.request("load_character", path=str(fixture_character))
+    original = engine_client.request("stats")
+    engine_client.request("set_condition", var="conditionEnemyShocked", value=True)
+    engine_client.request("set_condition", var="conditionEnemyShocked", value=False)
+    assert engine_client.request("stats") == original
+    with pytest.raises(EngineError):
+        engine_client.request("set_condition", var="noSuchOption", value=True)

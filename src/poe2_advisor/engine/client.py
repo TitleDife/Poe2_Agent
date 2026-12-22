@@ -12,13 +12,27 @@ from pathlib import Path
 from typing import Any
 
 from ..config import AppConfig
+from ..models import SkillGroup
 
-# Commands replayed after a restart (besides the last load_*). set_preset arrives in Task 4.
+# Commands replayed after a restart (besides the last load_*).
 REPLAYED_SETTINGS = ("set_main_skill", "set_preset")
 # list_skills recalculates once per skill group: its default timeout scales with the count.
 LIST_SKILLS_PER_GROUP_S = 1.0
 LIST_SKILLS_UNKNOWN_S = 30.0
 _EOF = object()
+_DEFAULT_ATTACK_PREFIXES = ("Dagger Stab", "Default Attack")
+
+
+def _is_default_attack(group: SkillGroup) -> bool:
+    if group.label.startswith(_DEFAULT_ATTACK_PREFIXES):
+        return True
+    return any("PlayerDefault" in gem.gem_id for gem in group.gems if not gem.is_support)
+
+
+def default_main_skill(groups: list[SkillGroup]) -> int:
+    """Index (SkillGroup.index) of the highest-dps real skill; falls back to the highest dps."""
+    real = [g for g in groups if not _is_default_attack(g)]
+    return max(real or groups, key=lambda g: g.dps).index
 
 
 class EngineError(Exception):

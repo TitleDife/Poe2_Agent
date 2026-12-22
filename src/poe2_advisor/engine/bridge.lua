@@ -162,6 +162,38 @@ function commands.set_main_skill(args)
 	return object()
 end
 
+local PRESET_BOSS = { boss = "Boss", mapping = "None" }
+
+local function setConfig(var, value)
+	local tab = build.configTab
+	tab.configSets[tab.activeConfigSetId].input[var] = value
+	local control = tab.varControls and tab.varControls[var]
+	if control then -- keep the widget in step: some option appliers read it
+		if control.SelByValue then control:SelByValue(value, "val") else control.state = value end
+	end
+	tab:BuildModList()
+end
+
+function commands.set_preset(args)
+	local value = PRESET_BOSS[args.preset]
+	if not value then error("unknown preset: " .. tostring(args.preset), 0) end
+	setConfig("enemyIsBoss", value)
+	recalc()
+	return object()
+end
+
+function commands.set_condition(args)
+	if type(args.var) ~= "string" or type(args.value) ~= "boolean" then
+		error("set_condition needs var:string and value:boolean", 0)
+	end
+	if not (build.configTab.varControls and build.configTab.varControls[args.var]) then
+		error("unknown config option: " .. args.var, 0)
+	end
+	setConfig(args.var, args.value)
+	recalc()
+	return stats()
+end
+
 function commands.stats()
 	return stats()
 end
