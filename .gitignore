@@ -8,3 +8,6 @@ __pycache__/
 *.pyc
 .venv/
 .env
+*.egg-info/
+__pycache__/
+.pytest_cache/
