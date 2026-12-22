@@ -34,6 +34,7 @@ const T = {
   pros: "ข้อดี",
   cons: "ข้อเสีย",
   sourceCharacter: "ตัวละครจาก PoB2",
+  viewOnTree: "ดูบนต้นไม้",
 };
 
 const SHOWN = 3;          // options per card
@@ -181,6 +182,12 @@ function passiveOption(o) {
   }
   if (numbers.childNodes.length) box.append(numbers);
   if (labels.childNodes.length) box.append(labels);
+  if (o.node_ids && o.node_ids.length) {
+    const view = el("button", "view-tree", T.viewOnTree);
+    view.type = "button";
+    view.addEventListener("click", () => window.showTreePath(o.node_ids));
+    box.append(view);
+  }
   return box;
 }
 
@@ -301,7 +308,28 @@ function render() {
   renderHeader();
   renderSkills();
   for (const card of document.querySelectorAll(".card")) renderCard(card);
+  PassiveTree.setState(state);
 }
+
+// ---------- tabs ----------
+
+function showTab(name) {
+  const tree = name === "tree";
+  for (const b of document.querySelectorAll(".tabs button")) {
+    b.classList.toggle("active", b.dataset.tab === name);
+    b.setAttribute("aria-selected", String(b.dataset.tab === name));
+  }
+  document.getElementById("tab-main").hidden = tree;
+  document.getElementById("tab-tree").hidden = !tree;
+  document.body.classList.toggle("tree-mode", tree);
+  PassiveTree.setVisible(tree);
+}
+
+// Used by the passive cards' `ดูบนต้นไม้`: switch tab and fit the view to the path.
+window.showTreePath = (nodeIds) => {
+  showTab("tree");
+  PassiveTree.showPath(nodeIds);
+};
 
 async function loadBuilds() {
   try {
@@ -330,6 +358,10 @@ function connect() {
 }
 
 function init() {
+  PassiveTree.init();
+  for (const b of document.querySelectorAll(".tabs button")) {
+    b.addEventListener("click", () => showTab(b.dataset.tab));
+  }
   for (const b of document.querySelectorAll(".presets button")) {
     b.addEventListener("click", () => post("/api/preset", { preset: b.dataset.preset }));
   }

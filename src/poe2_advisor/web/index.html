@@ -8,6 +8,10 @@
 </head>
 <body>
   <header>
+    <nav class="tabs" role="tablist">
+      <button type="button" role="tab" data-tab="main" class="active">หน้าหลัก</button>
+      <button type="button" role="tab" data-tab="tree">ต้นไม้</button>
+    </nav>
     <div class="row">
       <div id="character" class="character">—</div>
       <div class="presets" role="group" aria-label="preset">
@@ -34,7 +38,7 @@
     <div id="warnings" class="warnings" hidden></div>
     <div id="pob-warnings" class="pob-warnings" hidden></div>
   </header>
-  <main>
+  <main id="tab-main">
     <aside>
       <h2>สกิล</h2>
       <ul id="skills" class="skills"></ul>
@@ -54,6 +58,28 @@
       </article>
     </section>
   </main>
+  <section id="tab-tree" class="tree-tab" hidden>
+    <div class="tree-main">
+      <div class="tree-bar">
+        <span id="tree-points" class="tree-points"></span>
+        <button type="button" id="tree-recenter">กลับไปตำแหน่งตัวละคร</button>
+        <label class="tree-toggle"><input type="checkbox" id="tree-show-paths" checked> แสดงทางที่แนะนำ</label>
+        <span class="legend"><i class="sw damage"></i>ดาเมจ <i class="sw defence"></i>ป้องกัน <i class="sw clicked"></i>จุดที่คลิก</span>
+      </div>
+      <div id="tree-summary" class="tree-summary" hidden></div>
+      <div id="tree-fallback" class="tree-fallback" hidden></div>
+      <div id="tree-view" class="tree-view">
+        <canvas id="tree-canvas"></canvas>
+        <div id="tree-message" class="tree-message" hidden></div>
+        <div id="tree-tooltip" class="tree-tooltip" hidden></div>
+      </div>
+    </div>
+    <aside id="tree-panel" class="tree-panel">
+      <div id="tree-node" class="tree-node"></div>
+      <div id="tree-paths" class="tree-paths"></div>
+    </aside>
+  </section>
+  <script src="/static/tree.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

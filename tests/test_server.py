@@ -294,3 +294,33 @@ def test_tree_layout_engine_failure_is_500(svc):
         res = client.get("/api/tree/layout")
     assert res.status_code == 500
     assert res.json() == {"error": "โหลดต้นไม้ไม่สำเร็จ"}
+
+
+# -- tree tab (static checks) ----------------------------------------------
+
+def test_dashboard_has_tree_tab(svc):
+    with local_client(svc) as client:
+        page = client.get("/").text
+        tree_js = client.get("/static/tree.js")
+        app_js = client.get("/static/app.js").text
+    assert "หน้าหลัก" in page and "ต้นไม้" in page
+    assert 'data-tab="main"' in page and 'data-tab="tree"' in page
+    for slot in ("tree-canvas", "tree-panel", "tree-recenter", "tree-show-paths"):
+        assert f'id="{slot}"' in page
+    assert "<canvas" in page
+    assert "กลับไปตำแหน่งตัวละคร" in page
+    assert "/static/tree.js" in page
+    assert tree_js.status_code == 200
+    js = tree_js.text
+    for text in ("เดินไปไม่ถึงจากต้นไม้ตอนนี้", "กำลังคำนวณ…",
+                 "แปลงรูปต้นไม้ไม่สำเร็จ — แสดงแบบเรียบ", "/api/tree/layout", "/api/tree/eval",
+                 "/tree-assets/"):
+        assert text in js, text
+    assert "ดูบนต้นไม้" in app_js and "showTreePath" in app_js
+
+
+def test_web_code_never_uses_inner_html():
+    for name in ("tree.js", "app.js", "index.html"):
+        text = (server.WEB_DIR / name).read_text(encoding="utf-8")
+        assert "innerHTML" not in text and "outerHTML" not in text, name
+        assert "insertAdjacentHTML" not in text and "document.write" not in text, name
