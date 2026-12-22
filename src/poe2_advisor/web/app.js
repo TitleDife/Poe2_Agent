@@ -23,6 +23,7 @@ const T = {
   unmeasured: "ไม่มีตัวเลข",
   conflict: "ขัดกัน",
   lineage: "ถ้าเจอ",
+  needsSocket: "ต้องเพิ่มช่องด้วย Jeweller's Orb",
   tier: (x) => `ต้องใช้ Uncut Support tier ${x}`,
   moveFrom: (x, y) => `ย้ายมาจาก ${x} (-${y}%)`,
   remove: (g) => `ถอด ${g}`,
@@ -138,6 +139,7 @@ function supportOption(o) {
   }
   if (o.conflict) labels.append(label(T.conflict, true));
   if (o.lineage) labels.append(label(T.lineage));
+  if (o.kind === "add" && o.needs_socket) labels.append(label(T.needsSocket, true));
   if (labels.childNodes.length) box.append(labels);
   return box;
 }
@@ -267,6 +269,18 @@ function renderHeader() {
   const warnings = document.getElementById("warnings");
   warnings.replaceChildren(...(state.warnings || []).map((w) => el("div", null, w)));
   warnings.hidden = !(state.warnings || []).length;
+
+  // Main skill and its numbers; PoB2's own warnings (text only).
+  const main = (state.skills || []).find((g) => g.index === state.main_skill);
+  document.getElementById("main-skill-label").textContent = main ? main.label : "—";
+  const s = state.stats || {};
+  const statIds = [["stat-dps", s.combined_dps], ["stat-ehp", s.total_ehp], ["stat-life", s.life],
+    ["stat-es", s.energy_shield], ["stat-evasion", s.evasion]];
+  for (const [id, value] of statIds) document.getElementById(id).textContent = fmtNum(value);
+  const pobWarnings = document.getElementById("pob-warnings");
+  const lines = Array.isArray(s.warnings) ? s.warnings : [];
+  pobWarnings.replaceChildren(...lines.map((w) => el("div", null, String(w))));
+  pobWarnings.hidden = !lines.length;
 
   const select = document.getElementById("source");
   if (state.source && [...select.options].some((o) => o.value === state.source)) {

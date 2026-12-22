@@ -72,6 +72,19 @@ button:hover { border-color: var(--accent); }
   border-radius: 6px;
 }
 
+.stats .main-skill { font-weight: 600; }
+.stats .stat { color: var(--muted); }
+.stats .stat b { color: var(--text); }
+
+.pob-warnings {
+  margin-top: 0.3rem;
+  padding: 0.4rem 0.8rem;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--muted);
+}
+
 main {
   display: grid;
   grid-template-columns: minmax(16rem, 22rem) 1fr;

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -66,6 +66,35 @@ class StateHub:
         self._clients.discard(event)
 
 
+class LocalOnly:
+    """ASGI guard against DNS rebinding and cross-site WebSockets: the Host header must
+    be 127.0.0.1:<port> or localhost:<port>, and a WebSocket Origin, when sent, must be
+    http://127.0.0.1:<port> or http://localhost:<port>."""
+
+    def __init__(self, app: Any, port: int) -> None:
+        self.app = app
+        self.hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        self.origins = {f"http://{h}" for h in self.hosts}
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+                   for k, v in scope.get("headers", [])}
+        host_ok = headers.get("host", "").lower() in self.hosts
+        if scope["type"] == "http":
+            if not host_ok:
+                await PlainTextResponse("forbidden host", status_code=403)(scope, receive, send)
+                return
+        else:
+            origin = headers.get("origin")
+            if not host_ok or (origin is not None and origin.lower() not in self.origins):
+                await send({"type": "websocket.close", "code": 1008})
+                return
+        await self.app(scope, receive, send)
+
+
 class MainSkillBody(BaseModel):
     index: int
 
@@ -102,6 +131,7 @@ def create_app(service: Any) -> FastAPI:
             await asyncio.to_thread(service.stop)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(LocalOnly, port=service.config.port)
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
     @app.get("/")
