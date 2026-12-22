@@ -341,6 +341,8 @@ def test_tree_state_matches_character(engine_client, fixture_character):
     for key in ("allocated_notables", "allocated_keystones"):
         assert all(isinstance(n, str) and n for n in state[key])
     assert state["allocated_notables"] == sorted(state["allocated_notables"])
+    assert state["tree_version"] == "1_0"
+    assert engine_client.request("tree_layout")["version"] == state["tree_version"]
 
 
 @pytest.mark.engine

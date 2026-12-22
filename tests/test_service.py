@@ -53,7 +53,8 @@ class FakeEngine:
         self.tree_state_answer = {"allocated": [3, 1, 2], "granted": [], "points_used": 2,
                                   "allocated_notables": ["Heart of Ice"],
                                   "allocated_keystones": ["Chaos Inoculation"],
-                                  "points_total": None, "class_start": 1, "ascendancy": None}
+                                  "points_total": None, "class_start": 1, "ascendancy": None,
+                                  "tree_version": "1_0"}
         self.layout_error = False
         self.eval_entered = threading.Event()
 
@@ -92,7 +93,8 @@ class FakeEngine:
         if cmd == "tree_layout":
             if self.layout_error:
                 raise EngineError("boom")
-            return {"version": "1_0", "ascendancy": self.current.get("ascendancy"), "nodes": [{"id": 1}], "connections": [], "groups": []}
+            version = self.current.get("tree_state", self.tree_state_answer)["tree_version"]
+            return {"version": version, "ascendancy": self.current.get("ascendancy"), "nodes": [{"id": 1}], "connections": [], "groups": []}
         if cmd == "tree_eval":
             self.eval_entered.set()
             if self.eval_gate is not None:
@@ -775,6 +777,24 @@ def test_tree_layout_keeps_only_the_latest_entry(harness, tmp_path):
     assert [c for c, _ in h.engine.sent].count("tree_layout") == 3
 
 
+def test_tree_layout_cache_is_per_tree_version(harness, tmp_path):
+    old = tmp_path / "old.xml"
+    old.write_text("<old/>", encoding="utf-8")
+    h = harness()
+    h.files[str(old)] = {"dps": 50.0, "level": 30, "tree_state": {
+        "allocated": [1], "granted": [], "points_used": 0, "points_total": None,
+        "class_start": 1, "ascendancy": None, "tree_version": "0_5"}}
+    h.service.start()
+    first = h.wait(lambda s: s["status"] == "ready")
+    assert first["tree"]["tree_version"] == "1_0"
+    assert h.service.tree_layout()["version"] == "1_0"
+    h.service.select_source("build", old)  # same class and ascendancy, older tree
+    state = h.wait(lambda s: s["status"] == "ready" and s["source"] == "build:old.xml")
+    assert state["tree"]["tree_version"] == "0_5"
+    assert h.service.tree_layout()["version"] == "0_5"
+    assert [c for c, _ in h.engine.sent].count("tree_layout") == 2
+
+
 def test_tree_layout_failure_is_cached_and_reported(harness):
     h = harness()
     h.service.start()
@@ -824,3 +844,31 @@ def test_cached_tree_summary_is_published(harness):
     h = harness(explainer=FakeExplainer(available=False, cache=cached))
     h.service.start()
     assert h.wait(lambda s: s["explanation"]["status"] == "ok")["tree"]["summary"] == "สรุป"
+
+
+def test_explanation_publish_keeps_concurrent_tree_change(harness):
+    h = harness(explainer=FakeExplainer(available=False))
+    h.service.start()
+    h.wait(lambda s: s["status"] == "ready")
+    svc = h.service
+    original = svc._update
+
+    def assets_done():  # as _prepare_assets does: read and update under the lock
+        with svc._lock:
+            original(tree=dict(svc._state["tree"], assets_version="raced"))
+
+    def racing_update(gen=None, **changes):
+        if "explanation" in changes:  # the asset thread lands between read and update
+            other = threading.Thread(target=assets_done)
+            other.start()
+            other.join(0.2)
+        original(gen, **changes)
+
+    svc._update = racing_update
+    with svc._lock:
+        gen = svc._gen
+    svc._publish_explanation(gen, Explanation(status="ok", tree_summary="สรุป"))
+    svc._update = original
+    h.wait(lambda s: s["tree"]["assets_version"] == "raced")
+    tree = svc.state()["tree"]
+    assert tree["summary"] == "สรุป" and tree["assets_version"] == "raced"

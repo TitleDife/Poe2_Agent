@@ -264,7 +264,8 @@ class AnalysisService:
                     or state["status"] not in _LOADED_STATUSES):
                 return None
             current = {"character": dict(state["character"]), "preset": state["preset"],
-                       "main_skill": state["main_skill"]}
+                       "main_skill": state["main_skill"],
+                       "tree_version": state["tree"].get("tree_version")}
             return self._engine, self._gen, current
 
     def tree_layout(self) -> dict[str, Any] | None:
@@ -272,16 +273,16 @@ class AnalysisService:
         {"error": <Thai>} when the engine could not build it (retried next generation).
 
         Called from request threads: the engine client serialises requests, so this only
-        waits for the worker's current request. The latest (PoB2 version, class,
-        ascendancy) is cached.
+        waits for the worker's current request. The latest (PoB2 version, tree version,
+        class, ascendancy) is cached.
         """
         loaded = self._loaded()
         if loaded is None:
             return None
         engine, gen, current = loaded
         character = current["character"]
-        key = (self._pob.version if self._pob else None, character["class_name"],
-               character["ascendancy"])
+        key = (self._pob.version if self._pob else None, current["tree_version"],
+               character["class_name"], character["ascendancy"])
         with self._lock:
             if key in self._layout_cache:
                 cached = self._layout_cache[key]
@@ -546,7 +547,7 @@ class AnalysisService:
             return tree
         tree.update({k: raw.get(k) for k in (
             "allocated", "granted", "points_used", "points_total", "class_start", "ascendancy",
-            "allocated_notables", "allocated_keystones")})
+            "allocated_notables", "allocated_keystones", "tree_version")})
         for key in ("allocated_notables", "allocated_keystones"):
             tree[key] = [n for n in (tree[key] or []) if isinstance(n, str)]
         tree["allocated"] = list(tree["allocated"] or [])
@@ -617,9 +618,9 @@ class AnalysisService:
         return data
 
     def _publish_explanation(self, gen: int, exp: Explanation) -> None:
-        with self._lock:
+        with self._lock:  # held across read and update: no other tree change lost between
             tree = dict(self._state["tree"], summary=exp.tree_summary)
-        self._update(gen, explanation=exp.to_dict(), tree=tree)
+            self._update(gen, explanation=exp.to_dict(), tree=tree)
 
     def _claude_available(self) -> bool:
         """explainer.available() once (it runs `claude --version`); re-checked only
@@ -686,7 +687,7 @@ class AnalysisService:
             "tree": {"allocated": [], "granted": [], "points_used": None, "points_total": None,
                      "class_start": None, "ascendancy": None, "assets": self._assets_status,
                      "assets_version": self._assets_version, "summary": None,
-                     "allocated_notables": [], "allocated_keystones": []},
+                     "allocated_notables": [], "allocated_keystones": [], "tree_version": None},
         }
 
     def _source_label(self) -> str:

@@ -48,3 +48,45 @@ def test_sprite_sheets_keep_full_resolution():
     assert scales[2] == pytest.approx(2048 / 3999)   # a single big image is reduced
     assert scales[3] == 1                            # small single image kept
     assert scales[4] == pytest.approx(2048 / 4000)
+
+
+_KEYS = """
+const src = require("fs").readFileSync(process.argv[1], "utf8");
+global.document = { getElementById: () => null, createElement: () => ({}) };
+global.window = { devicePixelRatio: 1 };
+eval(src + "\\nglobal.PassiveTree = PassiveTree;");
+const states = JSON.parse(process.argv[2]);
+console.log(JSON.stringify(states.map((s) => [PassiveTree._keyOf(s), PassiveTree._stateHighlightKey(s)])));
+"""
+
+
+def _keys(states):
+    out = subprocess.run([NODE, "-e", _KEYS, str(server.WEB_DIR / "tree.js"), json.dumps(states)],
+                         capture_output=True, text=True, timeout=30, check=True)
+    return json.loads(out.stdout)
+
+
+def _state(**tree):
+    base = {"allocated": [1, 2], "granted": [], "class_start": 1, "ascendancy": None,
+            "tree_version": "1_0", "assets": "ok", "summary": None}
+    return {"status": "ready", "updated_at": "t0", "explanation": {"status": "pending"},
+            "supports": [], "passives": [{"kind": "damage", "node_ids": [5, 6]}],
+            "tree": dict(base, **tree)}
+
+
+def test_layout_key_includes_tree_version():
+    (new_layout, _), (old_layout, _) = _keys([_state(), _state(tree_version="0_5")])
+    assert new_layout != old_layout
+
+
+def test_highlights_rebuilt_only_for_tree_or_path_changes():
+    same = _state()
+    same.update(updated_at="t1", explanation={"status": "ok"}, supports=[{"gem_name": "X"}])
+    same["tree"]["summary"] = "สรุป"
+    other_paths = _state()
+    other_paths["passives"] = [{"kind": "defence", "node_ids": [5, 6]}]
+    keys = [k for _, k in _keys([_state(), same, _state(allocated=[1, 2, 3]),
+                                 _state(tree_version="0_5"), _state(assets="fallback"),
+                                 other_paths])]
+    assert keys[1] == keys[0]
+    assert len(set(keys[i] for i in (0, 2, 3, 4, 5))) == 5

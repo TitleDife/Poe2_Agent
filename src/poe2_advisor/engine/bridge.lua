@@ -707,7 +707,8 @@ function commands.tree_state()
 	-- PoB2 only knows the level-100 maximum, not the points this character has.
 	return { allocated = allocated, granted = granted, points_used = used, points_total = json.null,
 		allocated_notables = notables, allocated_keystones = keystones,
-		class_start = orNull(class and class.startNodeId), ascendancy = summary().ascendancy }
+		class_start = orNull(class and class.startNodeId), ascendancy = summary().ascendancy,
+		tree_version = tostring(spec.treeVersion) }
 end
 
 -- Stats for clicking a node, through PoB's misc calculator as the tree

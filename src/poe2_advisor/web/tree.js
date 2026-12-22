@@ -58,7 +58,7 @@ const PassiveTree = (() => {
 
   // layout
   let L = null;              // {version, nodes, byId, conns, connByPair, art, groups, bounds}
-  let layoutKey = null;      // class_start|ascendancy the layout belongs to
+  let layoutKey = null;      // class_start|ascendancy|tree_version the layout belongs to
   let layoutLoading = false;
   let layoutRetry = null;
   let message = null;
@@ -74,6 +74,7 @@ const PassiveTree = (() => {
   let grantedSet = new Set();
   let allocKey = null;
   let highlights = [];       // [{color, ids:Set, path:Path2D}]
+  let highlightStateKey = null; // stateHighlightKey() the highlights were last built for
 
   // view (screen = tree * scale + t, CSS pixels)
   const view = { scale: 0.1, tx: 0, ty: 0, w: 0, h: 0, dpr: 1, minScale: 0.01 };
@@ -276,7 +277,15 @@ const PassiveTree = (() => {
 
   function keyOf(s) {
     const t = (s && s.tree) || {};
-    return `${t.class_start}|${t.ascendancy}`;
+    return `${t.class_start}|${t.ascendancy}|${t.tree_version}`;
+  }
+
+  // The parts of a state the highlights and the scene are drawn from: a state that only
+  // changes other things (timestamps, explanation, supports…) leaves them as they are.
+  function stateHighlightKey(s) {
+    const t = (s && s.tree) || {};
+    const paths = ((s && s.passives) || []).map((o) => `${o.kind}:${(o.node_ids || []).join(",")}`);
+    return JSON.stringify([keyOf(s), t.allocated || [], t.granted || [], t.assets || null, paths]);
   }
 
   function treeKnown(s) {
@@ -302,7 +311,7 @@ const PassiveTree = (() => {
       .then(async (r) => {
         if (r.status === 503) { scheduleLayoutRetry(); return; }
         const body = await r.json().catch(() => ({}));
-        // The class/ascendancy changed while it loaded: that layout is not this tree's.
+        // The class/ascendancy/tree version changed while it loaded: not this tree's layout.
         if (treeKnown(state) && keyOf(state) !== key) { again = true; return; }
         if (!r.ok || body.error) {
           setMessage(body.error || TT.layoutError);
@@ -1072,7 +1081,7 @@ const PassiveTree = (() => {
     // While a new analysis loads, the state carries an empty tree: keep drawing the last one.
     const known = treeKnown(s);
     if (L && known && keyOf(s) !== layoutKey) {
-      // Another class/ascendancy: a new layout (and art) is needed.
+      // Another class/ascendancy/tree version: a new layout (and art) is needed.
       L = null;
       fitted = false;
       focusPath = null;
@@ -1093,7 +1102,11 @@ const PassiveTree = (() => {
       }
       loadManifest();
     }
-    buildHighlights();
+    const highlightKey = stateHighlightKey(s);
+    if (allocChanged || highlightKey !== highlightStateKey) {
+      highlightStateKey = highlightKey;
+      buildHighlights();
+    }
     if (evalBusy && selectedId !== null && !LIVE_STATUSES.has(s.status)) {
       // The analysis failed (error, no PoB2…): no answer will come; the next ready re-asks.
       evalSeq++;
@@ -1101,6 +1114,7 @@ const PassiveTree = (() => {
       evalWaiting = false;
       evalResult = null;
       evalError = TT.evalNoAnalysis;
+      buildHighlights(); // drop the clicked-node path
     }
     // Every finished analysis (new tree, preset or main skill) re-asks the selected node.
     if (selectedId !== null && s.status === "ready" && (prevStatus !== "ready" || allocChanged)) {
@@ -1143,6 +1157,7 @@ const PassiveTree = (() => {
     renderPanel();
   }
 
-  // _bitmapScale: exposed for tests/test_tree_js.py only.
-  return { init, setState, setVisible, showPath, _bitmapScale: bitmapScale };
+  // _bitmapScale, _keyOf, _stateHighlightKey: exposed for tests/test_tree_js.py only.
+  return { init, setState, setVisible, showPath, _bitmapScale: bitmapScale, _keyOf: keyOf,
+    _stateHighlightKey: stateHighlightKey };
 })();
