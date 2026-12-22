@@ -38,6 +38,7 @@ class AppConfig:
     engine_timeout_s: float = 5.0
     engine_startup_timeout_s: float = 120.0
     claude_timeout_s: float = 90.0
+    claude_model: str | None = None  # None: CLI default
     port: int = 8765
 
     @classmethod

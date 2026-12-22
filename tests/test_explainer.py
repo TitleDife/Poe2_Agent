@@ -1,0 +1,108 @@
+import json
+import threading
+
+from poe2_advisor.config import AppConfig
+from poe2_advisor.explainer import UNAVAILABLE_MSG, Explainer
+
+REPLY = {"supports": [{"title": "Add X", "why": "w", "pros": ["p"], "cons": ["c"], "option_ref": 0}],
+         "pairings": [], "passives": []}
+ANALYSIS = {"character": {"name": "SecretChar", "class_name": "Witch", "ascendancy": None, "level": 80},
+            "name": "SecretChar", "account": "SecretAcct", "preset": "boss",
+            "supports": [{"gem_name": "Added Cold", "pct": 12.5}]}
+
+
+def envelope(reply, is_error=False):
+    text = reply if isinstance(reply, str) else json.dumps(reply)
+    return json.dumps({"type": "result", "is_error": is_error, "result": text})
+
+
+class FakeRunner:
+    def __init__(self, stdout=None, code=0):
+        self.stdout, self.code, self.calls = stdout, code, []
+
+    def __call__(self, args, stdin_text, timeout):
+        self.calls.append((args, stdin_text, timeout))
+        return self.code, self.stdout
+
+
+def make(tmp_path, runner, which=lambda n: "C:/bin/claude.cmd", **cfg):
+    return Explainer(AppConfig(data_dir=tmp_path, **cfg), runner=runner, which=which)
+
+
+def test_parses_cli_json_envelope(tmp_path):
+    r = FakeRunner(envelope("```json\n" + json.dumps(REPLY) + "\n```"))
+    exp = make(tmp_path, r, claude_model="m1").explain(ANALYSIS)
+    assert exp.status == "ok"
+    assert exp.sections["supports"][0]["option_ref"] == 0
+    args, stdin, timeout = r.calls[0]
+    assert args[:4] == ["C:/bin/claude.cmd", "-p", "--output-format", "json"]
+    assert "--model" in args and "m1" in args
+    assert timeout == 90.0 and stdin
+
+
+def test_cache_hit_skips_cli(tmp_path):
+    r = FakeRunner(envelope(REPLY))
+    ex = make(tmp_path, r)
+    ex.explain(ANALYSIS)
+    assert ex.explain(ANALYSIS).status == "ok"
+    assert len(r.calls) == 1
+    assert list((tmp_path / "explain_cache").glob("*.json"))
+
+
+def test_missing_cli_returns_unavailable(tmp_path):
+    r = FakeRunner(envelope(REPLY))
+    ex = make(tmp_path, r, which=lambda n: None)
+    assert ex.available() is False
+    exp = ex.explain(ANALYSIS)
+    assert exp.status == "unavailable" and exp.message == UNAVAILABLE_MSG
+    assert r.calls == []
+
+
+def test_non_json_output_returns_unavailable(tmp_path):
+    for out, code in [("not json", 0), (envelope("sorry, plain text"), 0),
+                      (envelope(REPLY, is_error=True), 0), (envelope(REPLY), 1)]:
+        exp = make(tmp_path, FakeRunner(out, code)).explain(ANALYSIS)
+        assert exp.status == "unavailable" and exp.message == UNAVAILABLE_MSG
+    assert not (tmp_path / "explain_cache").exists()
+
+
+def test_prompt_has_no_character_name(tmp_path):
+    r = FakeRunner(envelope(REPLY))
+    make(tmp_path, r).explain(ANALYSIS)
+    prompt = r.calls[0][1]
+    assert "SecretChar" not in prompt and "SecretAcct" not in prompt
+    assert "Added Cold" in prompt and "Witch" in prompt
+
+
+def test_newer_job_cancels_older(tmp_path):
+    """Runner exposes kill(); the older job is killed and its on_done never fires."""
+    started, release = threading.Event(), threading.Event()
+    killed = []
+
+    class Blocking:
+        def __init__(self):
+            self.n = 0
+
+        def __call__(self, args, stdin_text, timeout):
+            self.n += 1
+            if self.n == 1:
+                started.set()
+                release.wait(5)
+                return 1, ""  # what a killed process yields
+            return 0, envelope(REPLY)
+
+        def kill(self):
+            killed.append(True)
+            release.set()
+
+    ex = make(tmp_path, Blocking())
+    done = []
+    ev1, ev2 = threading.Event(), threading.Event()
+    ex.explain_async(ANALYSIS, lambda e: (done.append(("old", e)), ev1.set()))
+    assert started.wait(5)
+    ex.explain_async({**ANALYSIS, "preset": "mapping"}, lambda e: (done.append(("new", e)), ev2.set()))
+    assert ev2.wait(5)
+    ex.join(5)
+    assert killed
+    assert [d[0] for d in done] == ["new"] and done[0][1].status == "ok"
+    assert not ev1.is_set()

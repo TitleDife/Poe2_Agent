@@ -83,3 +83,11 @@ class PairingOption(_Model):
     dps_pct: float | None  # None for mechanic-only pairings that were not measured
     candidate_skills: list[str]  # owned skills first, prefixed "(มีแล้ว) "
     measured: bool  # True: the gain comes from the engine
+
+
+@dataclass
+class Explanation(_Model):
+    status: str  # "ok" | "pending" | "unavailable"
+    # keys: supports, pairings, passives; item: {title, why, pros, cons, option_ref}
+    sections: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    message: str | None = None
