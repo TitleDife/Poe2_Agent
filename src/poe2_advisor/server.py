@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
+import json
 import logging
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -19,6 +21,8 @@ log = logging.getLogger(__name__)
 
 HOST = "127.0.0.1"  # local only: the dashboard is never exposed to the network
 WEB_DIR = Path(__file__).parent / "web"
+# Tree art file names do not change within a PoB2 version folder.
+ASSET_CACHE = "public, max-age=604800"
 
 
 class StateHub:
@@ -108,6 +112,41 @@ class SourceBody(BaseModel):
     path: str | None = None
 
 
+class TreeEvalBody(BaseModel):
+    node_id: int
+
+
+def asset_file(folder: Path, rel: str) -> Path | None:
+    """The file `rel` names inside `folder`, or None when it is missing or would be
+    outside the folder (`..`, absolute paths, drive letters, backslashes)."""
+    if not rel:
+        return None
+    base = folder.resolve()
+    try:
+        target = (base / rel).resolve()
+    except (OSError, ValueError):
+        return None
+    if not target.is_relative_to(base) or target == base or not target.is_file():
+        return None
+    return target
+
+
+class _LayoutBytes:
+    """The layout JSON (~3.7 MB) encoded and gzipped once per layout object."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._source: Any = None
+        self._raw = self._gz = b""
+
+    def get(self, layout: dict[str, Any]) -> tuple[bytes, bytes]:
+        with self._lock:
+            if layout is not self._source:
+                raw = json.dumps(layout, ensure_ascii=False, separators=(",", ":")).encode()
+                self._raw, self._gz, self._source = raw, gzip.compress(raw, 6), layout
+            return self._raw, self._gz
+
+
 def _build_names(builds: Path | None) -> list[str]:
     if builds is None:
         return []
@@ -172,6 +211,34 @@ def create_app(service: Any) -> FastAPI:
         else:
             raise HTTPException(400, "unknown source kind")
         return {"ok": True}
+
+    layout_bytes = _LayoutBytes()
+
+    @app.get("/api/tree/layout")
+    def get_tree_layout(request: Request) -> Response:
+        layout = service.tree_layout()
+        if layout is None:
+            raise HTTPException(503, "tree not ready")
+        raw, gz = layout_bytes.get(layout)
+        headers = {"Cache-Control": "no-store", "Vary": "Accept-Encoding"}
+        if "gzip" in request.headers.get("accept-encoding", "").lower():
+            return Response(gz, media_type="application/json",
+                            headers={**headers, "Content-Encoding": "gzip"})
+        return Response(raw, media_type="application/json", headers=headers)
+
+    @app.post("/api/tree/eval")
+    def post_tree_eval(body: TreeEvalBody) -> dict[str, Any]:
+        # A sync route: the engine call runs in the threadpool, never on the event loop.
+        return service.tree_eval(body.node_id)
+
+    @app.get("/tree-assets/{rel:path}")
+    def get_tree_asset(rel: str) -> FileResponse:
+        folder = service.tree_assets_dir()
+        target = asset_file(folder, rel) if folder is not None else None
+        if target is None:
+            raise HTTPException(404)
+        cache = ASSET_CACHE if target.suffix.lower() == ".png" else "no-cache"
+        return FileResponse(target, headers={"Cache-Control": cache})
 
     @app.websocket("/ws")
     async def ws(socket: WebSocket) -> None:

@@ -25,6 +25,19 @@ class FakeService:
         self.publish = lambda s: None
         self.calls = []
         self._state = _state()
+        self.layout = None
+        self.assets = None
+
+    def tree_layout(self):
+        self.calls.append(("tree_layout",))
+        return self.layout
+
+    def tree_eval(self, node_id):
+        self.calls.append(("tree_eval", node_id))
+        return {"node_id": node_id, "status": "add"}
+
+    def tree_assets_dir(self):
+        return self.assets
 
     def start(self):
         self.calls.append(("start",))
@@ -184,3 +197,92 @@ def test_builds_and_source(svc, tmp_path):
 def test_builds_without_folder(svc):
     with local_client(svc) as client:
         assert client.get("/api/builds").json() == {"builds": []}
+
+
+# -- passive tree ---------------------------------------------------------
+
+def test_tree_layout_503_until_ready_then_gzipped(svc):
+    with local_client(svc) as client:
+        assert client.get("/api/tree/layout").status_code == 503
+        svc.layout = {"version": "1_0", "nodes": [{"id": i, "name": "ทดสอบ"} for i in range(2000)]}
+        res = client.get("/api/tree/layout")
+        again = client.get("/api/tree/layout")
+    assert res.status_code == 200
+    assert res.headers["content-encoding"] == "gzip"
+    assert res.headers["content-type"].startswith("application/json")
+    assert int(res.headers["content-length"]) < len(res.content) / 5
+    assert res.json() == svc.layout == again.json()
+
+
+def test_tree_layout_plain_without_gzip(svc):
+    svc.layout = {"version": "1_0", "nodes": []}
+    with local_client(svc) as client:
+        res = client.get("/api/tree/layout", headers={"accept-encoding": "identity"})
+    assert res.status_code == 200 and "content-encoding" not in res.headers
+    assert res.json() == svc.layout
+
+
+def test_tree_eval_post(svc):
+    with local_client(svc) as client:
+        ok = client.post("/api/tree/eval", json={"node_id": 42})
+        bad = client.post("/api/tree/eval", json={"node_id": "x"})
+    assert ok.json() == {"node_id": 42, "status": "add"}
+    assert bad.status_code == 422
+    assert ("tree_eval", 42) in svc.calls
+
+
+@pytest.fixture
+def assets(svc, tmp_path):
+    folder = tmp_path / "data" / "tree-assets-0.27.0"
+    (folder / "sub").mkdir(parents=True)
+    (folder / "manifest.json").write_text('{"sprites": {}, "images": {}}', encoding="utf-8")
+    (folder / "skills-0.png").write_bytes(b"\x89PNG fake")
+    (folder / "sub" / "x.png").write_bytes(b"\x89PNG sub")
+    (tmp_path / "data" / "secret.txt").write_text("secret", encoding="utf-8")
+    (tmp_path / "data" / "tree-assets-0.27.0-other").mkdir()
+    (tmp_path / "data" / "tree-assets-0.27.0-other" / "y.png").write_bytes(b"other")
+    return folder
+
+
+def test_tree_assets_served(svc, assets):
+    with local_client(svc) as client:
+        assert client.get("/tree-assets/manifest.json").status_code == 404  # not ready
+        svc.assets = assets
+        manifest = client.get("/tree-assets/manifest.json")
+        png = client.get("/tree-assets/skills-0.png")
+        sub = client.get("/tree-assets/sub/x.png")
+        missing = client.get("/tree-assets/nope.png")
+        folder = client.get("/tree-assets/sub")
+    assert manifest.status_code == 200 and manifest.json() == {"sprites": {}, "images": {}}
+    assert png.status_code == 200 and png.content == b"\x89PNG fake"
+    assert png.headers["content-type"] == "image/png"
+    assert "max-age=" in png.headers["cache-control"]
+    assert "no-cache" in manifest.headers["cache-control"]
+    assert sub.status_code == 200
+    assert missing.status_code == 404 and folder.status_code == 404
+
+
+@pytest.mark.parametrize("path", [
+    "../secret.txt", "%2e%2e/secret.txt", "%2E%2E%2Fsecret.txt", "sub/../../secret.txt",
+    "..%5csecret.txt", "..\\secret.txt", "../tree-assets-0.27.0-other/y.png",
+])
+def test_tree_assets_traversal_is_404(svc, assets, path):
+    svc.assets = assets
+    with local_client(svc) as client:
+        res = client.get("/tree-assets/" + path)
+    assert res.status_code == 404
+    assert b"secret" not in res.content and b"other" not in res.content
+
+
+def test_tree_assets_absolute_paths_are_404(svc, assets, tmp_path):
+    svc.assets = assets
+    secret = (tmp_path / "data" / "secret.txt").resolve()
+    with local_client(svc) as client:
+        for path in (secret.as_posix(), "/" + secret.as_posix(), str(secret)):
+            res = client.get("/tree-assets/" + path)
+            assert res.status_code == 404, path
+    # whatever the client normalises, the resolver itself refuses to leave the folder
+    for raw in ("../secret.txt", "..\\secret.txt", secret.as_posix(), str(secret), "",
+                "sub/../../secret.txt"):
+        assert server.asset_file(assets, raw) is None, raw
+    assert server.asset_file(assets, "sub/x.png") == (assets / "sub" / "x.png").resolve()

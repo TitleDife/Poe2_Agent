@@ -10,7 +10,7 @@ from conftest import write_manifest
 from poe2_advisor.analysis import service as service_mod
 from poe2_advisor.analysis.service import AnalysisService
 from poe2_advisor.config import AppConfig
-from poe2_advisor.engine.client import EngineTimeout
+from poe2_advisor.engine.client import EngineError, EngineTimeout
 from poe2_advisor.models import Explanation, PairingOption, PassiveOption, SupportOption
 from poe2_advisor.watcher import FileWatcher
 
@@ -48,6 +48,8 @@ class FakeEngine:
         self.loaded = []  # source paths, matched by content: the service sends a copy
         self.current = None
         self.started = False
+        self.eval_gate = None  # Event: tree_eval waits on it (after eval_entered is set)
+        self.eval_entered = threading.Event()
 
     def start(self):
         self.started = True
@@ -73,6 +75,19 @@ class FakeEngine:
             return _stats(self.current["dps"])
         if cmd in ("set_preset", "set_main_skill"):
             return {}
+        if cmd == "tree_state":
+            return {"allocated": [3, 1, 2], "granted": [], "points_used": 2,
+                    "points_total": None, "class_start": 1, "ascendancy": None}
+        if cmd == "tree_layout":
+            return {"version": "1_0", "nodes": [{"id": 1}], "connections": [], "groups": []}
+        if cmd == "tree_eval":
+            self.eval_entered.set()
+            if self.eval_gate is not None:
+                self.eval_gate.wait(5)
+            if args["node_id"] == 404:
+                raise EngineError("unknown passive node: 404")
+            return {"node_id": args["node_id"], "status": "add", "points": 1,
+                    "dps": self.current["dps"]}
         raise AssertionError(f"unexpected command {cmd}")
 
     def _source(self, path):
@@ -139,7 +154,7 @@ def patched(monkeypatch):
 
 
 class Harness:
-    def __init__(self, tmp_path, explainer=None, version="0.27.0", **cfg):
+    def __init__(self, tmp_path, explainer=None, version="0.27.0", prepare_assets=None, **cfg):
         self.root = tmp_path / "pob"
         write_manifest(self.root, version)
         (self.root / "poe_api_response.json").write_text("{}", encoding="utf-8")
@@ -156,8 +171,15 @@ class Harness:
             return eng
 
         self.files = {str(self.root / "poe_api_response.json"): {"dps": 100.0, "level": 42}}
+        self.assets_calls = []
+
+        def assets(runtime, pob_version, data_dir):
+            self.assets_calls.append((runtime, pob_version, data_dir))
+            return tmp_path / "assets"
+
         self.service = AnalysisService(self.config, factory, self.explainer, self.published.append,
                                        prepare=lambda pob, config: tmp_path / "runtime",
+                                       prepare_assets=prepare_assets or assets,
                                        watch_interval_s=0.05)
 
     @property
@@ -557,7 +579,7 @@ def test_real_service_end_to_end(fixture_character, tmp_path):
     published = []
     svc = AnalysisService(AppConfig(data_dir=tmp_path / "data", pob_install=root),
                           EngineClient, FakeExplainer(), published.append,
-                          prepare=lambda p, c: runtime)
+                          prepare=lambda p, c: runtime, prepare_assets=lambda r, v, d: None)
     try:
         svc.start()
         deadline = time.monotonic() + 900
@@ -571,5 +593,144 @@ def test_real_service_end_to_end(fixture_character, tmp_path):
         assert final["stats"]["combined_dps"] > 0
         assert final["character"]["class_name"] == "Shadow"
         assert final["main_skill"] is not None
+        assert final["tree"]["allocated"] and final["tree"]["class_start"] is not None
+        layout = svc.tree_layout()
+        assert layout is not None and len(layout["nodes"]) > 1000
+        result = svc.tree_eval(final["tree"]["allocated"][-1])
+        assert result.get("status") in ("allocated", "granted"), result
+        assert svc.tree_eval(-12345) == {"error": service_mod.MSG_TREE_EVAL}
     finally:
         svc.stop()
+
+
+# -- passive tree ---------------------------------------------------------
+
+def _wait_until(pred, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not pred():
+        assert time.monotonic() < deadline, "condition not reached"
+        time.sleep(0.01)
+
+
+def test_tree_state_is_published_with_first_numbers(harness, tmp_path):
+    h = harness()
+    h.service.start()
+    final = h.wait(lambda s: s["status"] == "ready")
+    first = next(s for s in h.published if s["stats"] is not None)
+    assert first["tree"]["allocated"] == [3, 1, 2]
+    assert first["tree"]["points_used"] == 2 and first["tree"]["class_start"] == 1
+    assert first["tree"]["summary"] is None
+    cmds = [c for c, _ in h.engine.sent]
+    assert cmds[cmds.index("stats") + 1] == "tree_state"
+    _wait_until(lambda: h.last()["tree"]["assets"] == "ok")
+    assert h.service.tree_assets_dir() == tmp_path / "assets"
+    assert h.assets_calls == [(tmp_path / "runtime", "0.27.0", h.config.data_dir)]
+    assert final["warnings"] == []
+    # a second analysis neither converts again nor loses the assets status
+    h.service.set_preset("mapping")
+    again = h.wait(lambda s: s["status"] == "ready" and s["preset"] == "mapping")
+    assert again["tree"]["assets"] == "ok" and len(h.assets_calls) == 1
+
+
+def test_tree_assets_fallback_warning(harness):
+    h = harness(prepare_assets=lambda runtime, version, data_dir: None)
+    h.service.start()
+    state = h.wait(lambda s: s["tree"]["assets"] == "fallback")
+    assert service_mod.MSG_TREE_FALLBACK in state["warnings"]
+    assert h.service.tree_assets_dir() is None
+    h.service.set_preset("mapping")  # a new analysis keeps the warning
+    again = h.wait(lambda s: s["status"] == "ready" and s["preset"] == "mapping")
+    assert again["warnings"] == [service_mod.MSG_TREE_FALLBACK]
+    assert again["tree"]["assets"] == "fallback"
+
+
+def test_tree_assets_never_delay_numbers(harness, tmp_path):
+    release = threading.Event()
+
+    def slow_assets(runtime, version, data_dir):
+        release.wait(5)
+        return tmp_path / "assets"
+
+    h = harness(prepare_assets=slow_assets)
+    h.service.start()
+    try:
+        ready = h.wait(lambda s: s["status"] == "ready")
+        assert ready["tree"]["assets"] == "pending" and ready["supports"]
+        h.service.set_preset("mapping")  # later triggers are not held up either
+        h.wait(lambda s: s["status"] == "ready" and s["preset"] == "mapping")
+    finally:
+        release.set()
+    h.wait(lambda s: s["tree"]["assets"] == "ok")
+
+
+def test_tree_layout_none_before_ready_then_cached(harness):
+    h = harness()
+    assert h.service.tree_layout() is None  # no engine yet
+    h.service.start()
+    h.wait(lambda s: s["status"] == "ready")
+    first = h.service.tree_layout()
+    assert first["version"] == "1_0"
+    assert h.service.tree_layout() is first
+    assert [c for c, _ in h.engine.sent].count("tree_layout") == 1
+
+
+def test_tree_eval_is_cached_per_generation(harness):
+    h = harness()
+    h.service.start()
+    h.wait(lambda s: s["status"] == "ready")
+    a = h.service.tree_eval(7)
+    b = h.service.tree_eval(7)
+    assert a == b == {"node_id": 7, "status": "add", "points": 1, "dps": 100.0}
+    assert [c for c, _ in h.engine.sent].count("tree_eval") == 1
+    h.service.set_preset("mapping")  # new generation: asked again
+    h.wait(lambda s: s["status"] == "ready" and s["preset"] == "mapping")
+    h.service.tree_eval(7)
+    assert [c for c, _ in h.engine.sent].count("tree_eval") == 2
+
+
+def test_tree_eval_errors_are_thai(harness):
+    h = harness()
+    assert h.service.tree_eval(7) == {"error": service_mod.MSG_TREE_NOT_READY}
+    h.service.start()
+    h.wait(lambda s: s["status"] == "ready")
+    assert h.service.tree_eval(404) == {"error": service_mod.MSG_TREE_EVAL}
+
+
+def test_tree_eval_stale_when_a_trigger_lands_mid_eval(harness):
+    h = harness()
+    h.service.start()
+    h.wait(lambda s: s["status"] == "ready")
+    h.engine.eval_gate = threading.Event()
+    out = {}
+    t = threading.Thread(target=lambda: out.update(r=h.service.tree_eval(9)))
+    t.start()
+    assert h.engine.eval_entered.wait(5)
+    h.service.set_preset("mapping")
+    h.engine.eval_gate.set()
+    t.join(5)
+    assert out["r"] == {"stale": True}
+    h.wait(lambda s: s["status"] == "ready" and s["preset"] == "mapping")
+    h.engine.eval_gate = None
+    assert h.service.tree_eval(9)["node_id"] == 9  # the stale answer was not cached
+
+
+def test_tree_eval_during_analysis_keeps_results(harness, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_supports(engine, groups, main, level, config, bl):
+        entered.set()
+        release.wait(5)
+        engine.request("stats")
+        return [_support("Brutality")]
+
+    monkeypatch.setattr(service_mod, "analyze_supports", slow_supports)
+    h = harness()
+    h.service.start()
+    assert entered.wait(5)
+    assert h.last()["status"] == "analyzing"
+    result = h.service.tree_eval(5)
+    assert result == {"node_id": 5, "status": "add", "points": 1, "dps": 100.0}
+    release.set()
+    final = h.wait(lambda s: s["status"] == "ready")
+    assert [o["gem_name"] for o in final["supports"]] == ["Brutality"]
+    assert final["passives"] and final["pairings"] and final["warnings"] == []
